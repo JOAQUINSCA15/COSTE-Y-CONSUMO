@@ -492,7 +492,7 @@ const HEADER_WORDS = ["producto", "articulo", "artículo", "item", "nombretienda
 
 // Sube este número cada vez que se publique un cambio, para poder comprobar a simple
 // vista (pie de página) si el navegador está sirviendo la versión desplegada más reciente.
-const IL_COSTO_VERSION = "2025-09-20.23";
+const IL_COSTO_VERSION = "2025-09-20.25";
 
 // IDs de los Google Sheets de inventario semanal de congelados, uno por tienda. Cada uno
 // debe estar compartido como "Cualquier persona con el enlace puede ver" para que la lectura
@@ -1086,12 +1086,65 @@ function parseConsumiblesGrid(grid) {
   return Array.from(mapa.values()).map((a) => ({ ...a, valor: Math.round(a.valor * 100) / 100 })).sort((x, y) => x.fecha.localeCompare(y.fecha));
 }
 
-async function fetchRecuentosGoogleSheet(docId) {
-  const { grid } = await fetchGoogleSheetFull(docId, TAB_RECUENTOS, "A1:P5000");
-  return parseRecuentosGrid(grid);
+// Lectura exacta (texto tal como se ve) a través del script de Apps Script, sin que Google adivine tipos de
+// columna (que puede dejar vacías celdas de una columna con tipos mezclados). Si no hay script o falla, se usa gviz.
+async function fetchHojaPorScript(url, tab) {
+  const j = await _facturasApi(url, { action: "hoja", tab });
+  return j.grid;
 }
-async function fetchConsumiblesGoogleSheet(docId) {
-  const { grid } = await fetchGoogleSheetFull(docId, TAB_CONSUMIBLES, "A1:Q60000");
+// Google decide el tipo de cada columna por mayoría y deja VACÍAS las celdas de otro tipo (p. ej. una fecha guardada
+// como texto entre fechas reales). Se detectan esas celdas y se vuelven a pedir una a una (con un rango de una sola
+// celda no hay mayoría que valga, así que llega el valor tal cual).
+const _colA1 = (i) => String.fromCharCode(65 + i);
+async function fetchCeldaGoogleSheet(docId, sheetName, a1) {
+  const url = `https://docs.google.com/spreadsheets/d/${docId}/gviz/tq?tqx=out:csv&sheet=${encodeURIComponent(sheetName)}&range=${a1}:${a1}&headers=0&_=${Date.now()}`;
+  const resp = await fetch(url, { cache: "no-store" });
+  if (!resp.ok) return "";
+  const text = await resp.text();
+  if (text.trim().startsWith("<")) return "";
+  const vals = parseCsvGrid(text).flat().map((x) => String(x == null ? "" : x).trim()).filter(Boolean);
+  return vals.length ? vals[vals.length - 1] : "";
+}
+async function repararCeldasVaciasRecuentos(docId, grid) {
+  if (!grid || grid.length < 2) return 0;
+  const cab = grid[0].map(_nzTraspaso);
+  const claves = ["fecha recuento", "litros -13", "litros -20", "litros vitrina", "litros total", "macarons", "mac. grandiosos", "gofres", "creps"].map((n) => cab.indexOf(n)).filter((i) => i >= 0);
+  const iEst = cab.indexOf("estado"), iTienda = cab.indexOf("tienda");
+  const pendientes = [];
+  for (let r = 1; r < grid.length; r++) {
+    const row = grid[r] || [];
+    const tieneDatos = String(row[iTienda] || "").trim() !== "" && String(row[iEst] || "").trim().toUpperCase() === "OK";
+    if (!tieneDatos) continue;
+    for (const c of claves) if (String(row[c] == null ? "" : row[c]).trim() === "") pendientes.push([r, c]);
+  }
+  let reparadas = 0;
+  for (const [r, c] of pendientes.slice(0, 60)) {
+    try {
+      const v = await fetchCeldaGoogleSheet(docId, TAB_RECUENTOS, `${_colA1(c)}${r + 1}`);
+      if (v !== "") { grid[r][c] = v; reparadas++; }
+    } catch (e) {}
+  }
+  return reparadas;
+}
+async function fetchRecuentosGoogleSheet(docId, scriptUrl) {
+  let grid = null, via = "gviz", motivo = "";
+  if (scriptUrl) {
+    try { grid = await fetchHojaPorScript(scriptUrl, TAB_RECUENTOS); via = "script"; }
+    catch (e) { motivo = e.message; }
+  }
+  let reparadas = 0;
+  if (!grid) {
+    grid = (await fetchGoogleSheetFull(docId, TAB_RECUENTOS, "A1:P5000")).grid;
+    reparadas = await repararCeldasVaciasRecuentos(docId, grid);
+  }
+  const out = parseRecuentosGrid(grid);
+  out.via = via; out.motivoSinScript = motivo; out.reparadas = reparadas;
+  return out;
+}
+async function fetchConsumiblesGoogleSheet(docId, scriptUrl) {
+  let grid = null;
+  if (scriptUrl) { try { grid = await fetchHojaPorScript(scriptUrl, TAB_CONSUMIBLES); } catch (e) {} }
+  if (!grid) grid = (await fetchGoogleSheetFull(docId, TAB_CONSUMIBLES, "A1:Q60000")).grid;
   return parseConsumiblesGrid(grid);
 }
 
@@ -2616,18 +2669,18 @@ function CosteTeoricoApp() {
     setDatosAviso("");
     setGestionMsg("");
     try {
-      const recs = await fetchRecuentosGoogleSheet(id);
+      const recs = await fetchRecuentosGoogleSheet(id, String(facturasUrl || "").trim());
       let cons = [];
-      try { cons = await fetchConsumiblesGoogleSheet(id); }
+      try { cons = await fetchConsumiblesGoogleSheet(id, String(facturasUrl || "").trim()); }
       catch (e) { setDatosAviso(`Consumibles no cargados: ${e.message}`); }
       setDatosRecuentos(recs);
       setDatosConsumibles(cons);
       const desc = recs.descartadas || [];
       if (desc.length) {
-        const txt = `Recuentos: ${recs.length} usados de ${recs.filasLeidas} filas leídas. No se usan: ` + desc.slice(0, 8).map((d) => `fila ${d.fila} (${d.tienda}, ${d.fecha}) → ${d.motivo}`).join("; ");
+        const txt = `${recs.reparadas ? `(${recs.reparadas} celdas vacías recuperadas) ` : ""}Recuentos (${recs.via === "script" ? "lectura exacta" : "lectura de Google" + (recs.motivoSinScript ? ", el script falló: " + recs.motivoSinScript : "")}): ${recs.length} usados de ${recs.filasLeidas} filas leídas. No se usan: ` + desc.slice(0, 8).map((d) => `fila ${d.fila} (${d.tienda}, ${d.fecha}) → ${d.motivo}`).join("; ");
         setDatosAviso((a) => (a ? a + " · " : "") + txt);
       } else if (recs.length) {
-        setDatosAviso((a) => (a ? a + " · " : "") + `Recuentos: ${recs.length} usados de ${recs.filasLeidas} filas leídas.`);
+        setDatosAviso((a) => (a ? a + " · " : "") + `${recs.reparadas ? `(${recs.reparadas} celdas vacías recuperadas) ` : ""}Recuentos (${recs.via === "script" ? "lectura exacta" : "lectura de Google" + (recs.motivoSinScript ? ", el script falló: " + recs.motivoSinScript : "")}): ${recs.length} usados de ${recs.filasLeidas} filas leídas.`);
       }
       setDatosCarga(new Date());
       setGestionA(null);
