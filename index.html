@@ -492,7 +492,7 @@ const HEADER_WORDS = ["producto", "articulo", "artículo", "item", "nombretienda
 
 // Sube este número cada vez que se publique un cambio, para poder comprobar a simple
 // vista (pie de página) si el navegador está sirviendo la versión desplegada más reciente.
-const IL_COSTO_VERSION = "2025-09-20.18";
+const IL_COSTO_VERSION = "2025-09-20.22";
 
 // IDs de los Google Sheets de inventario semanal de congelados, uno por tienda. Cada uno
 // debe estar compartido como "Cualquier persona con el enlace puede ver" para que la lectura
@@ -1252,8 +1252,10 @@ function ventasTramoTienda(ventas, tienda, desde, hasta) {
 }
 
 async function extractPdfText(file) {
+  return extractPdfTextFromBuffer(await file.arrayBuffer());
+}
+async function extractPdfTextFromBuffer(buf) {
   const pdfjsLib = await loadPdfJs();
-  const buf = await file.arrayBuffer();
   const pdf = await pdfjsLib.getDocument({ data: buf }).promise;
   let fullText = "";
   for (let p = 1; p <= pdf.numPages; p++) {
@@ -1283,6 +1285,87 @@ async function extractPdfText(file) {
     .replace(/Produit\s+issu\s+de\s+l['’]agriculture\s+biologique,?\s*certifi[ée]\s*par\s*Ecocert\s*FR-?BIO-?0?1\.?/gi, " ")
     .replace(/Prix\s+incluant\s+la\s+contribution\s+Eco-?Emballage\.?/gi, " ");
   return fullText;
+}
+
+// ---------------------------------------------------------------------------
+// FACTURAS DE COMPRA que llegan por correo: el script "Il Costo - Facturas" (Apps Script) guarda los PDF
+// del Gmail y los expone con un token; Il Costo los baja, los lee con parseFacturaText y los reparte
+// por tienda (según "Adresse de livraison") y fecha (albarán).
+// ---------------------------------------------------------------------------
+const FACTURAS_URL = ""; // URL /exec de la aplicación web "Il Costo - Facturas"
+const FACTURAS_TOKEN = "097962a01671267fc525a5d0ef5d4d21";
+
+function tiendaDeEntrega(nombre) {
+  const n = _nzTraspaso(nombre).toUpperCase();
+  if (/CATEDRAL/.test(n)) return "Catedral";
+  if (/ALEMANES|NARANJOS/.test(n)) return "Patio de los Naranjos";
+  if (/CONSTITUCION|AVENIDA/.test(n)) return "Sevilla Avenida";
+  if (/PLAZA NUEVA/.test(n)) return "Plaza Nueva";
+  if (/ALCAZAR/.test(n)) return "Alcázar";
+  if (/STORAGE|ALMACEN/.test(n)) return "Almacén";
+  return null;
+}
+
+// Número, fecha (la del albarán; si no, la de factura), dirección de entrega y tienda de una factura de "-18° SAS".
+function extraerMetaFactura(rawLines, text) {
+  const cabIdx = rawLines.findIndex((x) => /^DATE\s+REFERENCE/i.test(x));
+  const cab = cabIdx >= 0 ? rawLines[cabIdx + 1] || "" : "";
+  const mc = cab.match(/^(\S+)\s+(\d{2})\/(\d{2})\/(\d{2,4})\s*(.*)$/);
+  const numero = (text.match(/Facture\s*\|\s*\w+\s*\|\s*(FA\d+)/) || text.match(/\b(FA\d{6})\b/) || [])[1] || (mc ? mc[1] : "");
+  const aIso = (d, m, y) => `${y.length === 2 ? "20" + y : y}-${m}-${d}`;
+  const fechaFactura = mc ? aIso(mc[2], mc[3], mc[4]) : "";
+  const mb = text.match(/^BL\d+\s+(\d{2})\/(\d{2})\/(\d{2,4})/m);
+  const fecha = mb ? aIso(mb[1], mb[2], mb[3]) : fechaFactura;
+  const iEnt = rawLines.findIndex((x) => /^Adresse de livraison/i.test(x));
+  const entrega = iEnt >= 0 ? rawLines[iEnt + 1] || "" : "";
+  const esAbono = /\bAvoir\b/i.test(cab) || (!/Facture\s*\|/.test(text) && /^AV\d/.test(cab));
+  const me = text.match(/Date d['’]exp[ée]dition\s*:\s*(\d{2})\/(\d{2})\/(\d{2,4})/i);
+  const expedicion = me ? aIso(me[1], me[2], me[3]) : fecha;
+  return { numero, fecha, expedicion, fechaFactura, entrega, tienda: tiendaDeEntrega(entrega), referencia: mc ? mc[5].trim() : "", esAbono };
+}
+
+// Llegada por defecto según el día de la "Date d'expédition": lunes → viernes (+4), viernes → martes (+4).
+// Otros días no tienen regla: se usa la propia fecha de expedición y se marca para revisar.
+function llegadaPorDefecto(expIso) {
+  if (!expIso) return { iso: "", regla: false };
+  const dow = new Date(expIso + "T12:00:00").getDay();
+  if (dow === 1) return { iso: _sumaDiasIso(expIso, 4), regla: true };
+  if (dow === 5) return { iso: _sumaDiasIso(expIso, 4), regla: true };
+  return { iso: expIso, regla: false };
+}
+const _b64ToBytes = (b64) => {
+  const bin = atob(b64);
+  const u = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+  return u;
+};
+async function _facturasApi(url, params) {
+  const q = Object.entries({ ...params, token: FACTURAS_TOKEN }).map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join("&");
+  let r;
+  try { r = await fetch(`${url}${url.includes("?") ? "&" : "?"}${q}`, { cache: "no-store" }); }
+  catch (e) { throw new Error("no se pudo conectar con el servidor de facturas"); }
+  if (!r.ok) throw new Error(`el servidor de facturas respondió ${r.status}`);
+  const j = await r.json();
+  if (!j.ok) throw new Error(`servidor de facturas: ${j.error}`);
+  return j;
+}
+const fetchFacturasLista = async (url) => (await _facturasApi(url, { action: "lista" })).facturas;
+const fetchFacturaPdf = async (url, id) => _b64ToBytes((await _facturasApi(url, { action: "pdf", id })).base64);
+
+const sumarCompras = (facturas) => facturas.reduce((a, f) => {
+  Object.keys(a).forEach((k) => { a[k] += (f.totales && f.totales[k]) || 0; });
+  return a;
+}, { litrosHelado: 0, macarons: 0, macaronsGrandiosos: 0, gofres: 0, creps: 0 });
+// Una factura puede llegar por correo más de una vez: se cuenta una sola vez por número.
+function facturasUnicas(facturas) {
+  const vistos = new Set(), out = [];
+  for (const f of facturas) {
+    const k = f.numero || f.id;
+    if (vistos.has(k)) continue;
+    vistos.add(k);
+    out.push(f);
+  }
+  return out;
 }
 
 // Interpreta el texto de una factura de proveedor: detecta líneas de helado (litros),
@@ -1382,7 +1465,7 @@ function parseFacturaText(text) {
   const totales = { litrosHelado: 0, macarons: 0, macaronsGrandiosos: 0, gofres: 0, creps: 0 };
   for (const d of detected) totales[d.categoria] += d.valor;
 
-  return { detected, ignoradas, noReconocidas, totales };
+  return { detected, ignoradas, noReconocidas, totales, ...extraerMetaFactura(rawLines, text) };
 }
 
 function parseSalesInput(text) {
@@ -1613,6 +1696,13 @@ function CosteTeoricoApp() {
   const [gestionMsg, setGestionMsg] = useState("");
   const [gestionTipo, setGestionTipo] = useState("congelados"); // "congelados" | "consumibles"
   const autoCargaRef = useRef(false);
+  const [gestionVentasMsg, setGestionVentasMsg] = useState("");
+  const [comprasAuto, setComprasAuto] = useState([]); // facturas leídas del correo
+  const [comprasAsign, setComprasAsign] = useState({}); // id -> tienda asignada a mano
+  const [facturasUrl, setFacturasUrl] = useState(FACTURAS_URL);
+  const [facturasLoading, setFacturasLoading] = useState(false);
+  const [facturasMsg, setFacturasMsg] = useState("");
+  const [comprasLlegadaMan, setComprasLlegadaMan] = useState({}); // id -> fecha de llegada fijada a mano
   const [ventasDashId, setVentasDashId] = useState(GOOGLE_SHEET_VENTAS);
   const [ventasDash, setVentasDash] = useState([]);
   const [ventasDashCarga, setVentasDashCarga] = useState(null);
@@ -1781,6 +1871,16 @@ function CosteTeoricoApp() {
         const vs = await storage.get("il_costo_ventas_dash_id_v2", false);
         if (vs && vs.value) setVentasDashId(vs.value);
       } catch (e) {}
+      try {
+        const ca = await storage.get("il_costo_compras_auto", false);
+        if (ca && ca.value) setComprasAuto(JSON.parse(ca.value));
+        const cs = await storage.get("il_costo_compras_asign", false);
+        if (cs && cs.value) setComprasAsign(JSON.parse(cs.value));
+        const cl = await storage.get("il_costo_compras_llegada", false);
+        if (cl && cl.value) setComprasLlegadaMan(JSON.parse(cl.value));
+        const fu = await storage.get("il_costo_facturas_url_v2", false);
+        if (fu && fu.value) setFacturasUrl(fu.value);
+      } catch (e) {}
       setLoaded(true);
     })();
   }, []);
@@ -1805,6 +1905,22 @@ function CosteTeoricoApp() {
     if (!loaded) return;
     storage.set("il_costo_ventas_dash_id_v2", ventasDashId, false).catch(() => {});
   }, [ventasDashId, loaded]);
+  useEffect(() => {
+    if (!loaded) return;
+    storage.set("il_costo_compras_auto", JSON.stringify(comprasAuto), false).catch(() => {});
+  }, [comprasAuto, loaded]);
+  useEffect(() => {
+    if (!loaded) return;
+    storage.set("il_costo_compras_asign", JSON.stringify(comprasAsign), false).catch(() => {});
+  }, [comprasAsign, loaded]);
+  useEffect(() => {
+    if (!loaded) return;
+    storage.set("il_costo_compras_llegada", JSON.stringify(comprasLlegadaMan), false).catch(() => {});
+  }, [comprasLlegadaMan, loaded]);
+  useEffect(() => {
+    if (!loaded) return;
+    storage.set("il_costo_facturas_url_v2", facturasUrl, false).catch(() => {});
+  }, [facturasUrl, loaded]);
 
   // Guardar automáticamente inventarios (manual + archivos) y facturas confirmadas cuando cambian.
   // Se salta el primer render (antes de que termine de cargar lo persistido) para no sobrescribir con vacío.
@@ -2444,6 +2560,49 @@ function CosteTeoricoApp() {
     setActiveTab("teorico");
   };
 
+  // ---- Gestión: subir el Excel de ventas por producto SIN escribir fechas: el periodo es el del tramo elegido ----
+  const handleVentasDelTramo = async (e) => {
+    const files = Array.from(e.target.files || []);
+    e.target.value = "";
+    if (!files.length) return;
+    if (!gestionFilasOk.length) { setGestionVentasMsg("Primero elige un tramo con al menos una tienda con los dos recuentos."); return; }
+    setGestionVentasMsg("Leyendo…");
+    const normTramo = gestionFilasOk.map((f) => ({ f, k: _normTienda(f.tienda), per: gestionPeriodo(f) }));
+    const nuevos = [], avisos = [];
+    for (const file of files) {
+      try {
+        const wb = XLSX.read(await file.arrayBuffer(), { type: "array" });
+        const aoa = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, defval: null });
+        const { rows } = parseWorkbookRows(aoa);
+        const delTramo = rows.filter((r) => normTramo.some((t) => t.k === _normTienda(r.tienda)));
+        if (!delTramo.length) {
+          const enArchivo = [...new Set(rows.map((r) => String(r.tienda || "").replace(/^Amorino\s+/i, "").trim()).filter(Boolean))];
+          avisos.push(`${file.name}: no tiene ninguna de las tiendas del tramo (trae: ${enArchivo.join(", ") || "ninguna"})`);
+          continue;
+        }
+        const tiendas = [...new Set(delTramo.map((r) => String(r.tienda || "").replace(/^Amorino\s+/i, "").trim()).filter(Boolean))];
+        const pers = normTramo.filter((t) => tiendas.some((x) => _normTienda(x) === t.k)).map((t) => t.per);
+        const desde = pers.map((p) => p.desde).sort()[0], hasta = pers.map((p) => p.hasta).sort().slice(-1)[0];
+        if (delTramo.length < rows.length) avisos.push(`${file.name}: se han dejado fuera ${rows.length - delTramo.length} líneas de tiendas que no están en el tramo`);
+        nuevos.push({ id: `v_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`, fileName: file.name, desde, hasta, tiendas, rows: delTramo, subidoEn: new Date().toISOString() });
+      } catch (err) {
+        avisos.push(`${file.name}: ${err.message}`);
+      }
+    }
+    if (nuevos.length) {
+      setVentasBiblioteca((b) => [...b, ...nuevos]);
+      setVentasSel(Object.fromEntries(nuevos.map((n) => [n.id, true])));
+      setParsedRows(nuevos.flatMap((n) => n.rows));
+      setVentasFuentes(nuevos.map((x) => ({ label: `${x.fileName} · ${_fmtFechaIso(x.desde)} – ${_fmtFechaIso(x.hasta)} (${x.rows.length} líneas)`, n: x.rows.length })));
+      setSkippedCount(0);
+      setSkippedLinesList([]);
+      const tiendasSel = [...new Set(nuevos.flatMap((n) => n.tiendas))];
+      setSelectedTienda(tiendasSel.length === 1 ? tiendasSel[0] : "Todas las tiendas (sistema)");
+    }
+    const ok = nuevos.length ? `✓ ${nuevos.length} archivo(s) cargados en el análisis con el periodo del tramo (${nuevos.map((n) => `${_fmtIsoEs(n.desde)} – ${_fmtIsoEs(n.hasta)}`).join(" · ")}).` : "";
+    setGestionVentasMsg([ok, ...avisos].filter(Boolean).join(" · "));
+  };
+
   // ---- Gestión: datos, selección de tramo y carga en Coste Real ----
   const handleCargarDatos = async () => {
     const id = _idDeHoja(datosSheetId);
@@ -2554,6 +2713,11 @@ function CosteTeoricoApp() {
       const totalNeta = gestionFilasOk.reduce((a, f) => { const p = gestionPeriodo(f); return a + ventasTramoTienda(ventasDash, f.tienda, p.desde, p.hasta).neta; }, 0);
       if (totalNeta > 0) setVentaNetaManual(totalNeta.toFixed(2));
     }
+    if (comprasAuto.length) {
+      const todas = comprasTramo.flatMap((c) => c.facturas.map((x) => ({ ...x, _tienda: c.tienda })));
+      setFacturasConfirmadas(todas.map((x) => ({ fileName: `${x.numero} · ${x._tienda} · llega ${_fmtIsoEs(comprasLlegada(x))}`, detected: x.detected || [], ignoradas: [], noReconocidas: x.noReconocidas || [], totales: x.totales })));
+      setCompras(sumarCompras(todas));
+    }
     setGestionMsg("");
     setActiveTab("real");
   };
@@ -2581,7 +2745,7 @@ function CosteTeoricoApp() {
     }
   };
   const handleCargarTodo = async () => {
-    const tareas = [handleCargarVentasDashboard()];
+    const tareas = [handleCargarVentasDashboard(), handleSincronizarFacturas()];
     if (_idDeHoja(datosSheetId)) tareas.push(handleCargarDatos());
     await Promise.all(tareas);
   };
@@ -2601,6 +2765,49 @@ function CosteTeoricoApp() {
   const ventasConsFilas = ventasDashUltima && ventasConsDesdeEf && ventasConsHastaEf && ventasConsDesdeEf <= ventasConsHastaEf
     ? ventasConsTiendas.map((t) => ({ tienda: t, ...ventasTramoTienda(ventasDash, t, ventasConsDesdeEf, ventasConsHastaEf) }))
     : [];
+
+  // ---- Gestión: facturas de compra del correo ----
+  const handleSincronizarFacturas = async () => {
+    const url = String(facturasUrl || "").trim();
+    if (!url) return;
+    setFacturasLoading(true);
+    setFacturasMsg("Buscando facturas nuevas…");
+    try {
+      const lista = await fetchFacturasLista(url);
+      const conocidos = new Set(comprasAuto.map((f) => f.id));
+      const nuevas = lista.filter((x) => !conocidos.has(x.id));
+      const out = [];
+      let fallos = 0, n = 0;
+      for (const x of nuevas) {
+        n++;
+        setFacturasMsg(`Leyendo factura ${n}/${nuevas.length}…`);
+        try {
+          const bytes = await fetchFacturaPdf(url, x.id);
+          const p = parseFacturaText(await extractPdfTextFromBuffer(bytes));
+          const valida = !!p.numero && !p.esAbono && Object.values(p.totales).some((v) => v > 0);
+          out.push({ id: x.id, archivo: x.nombre, numero: p.numero || x.numero, fecha: p.fecha || x.fechaCorreo, expedicion: p.expedicion || p.fecha || x.fechaCorreo, entrega: p.entrega, tienda: p.tienda, referencia: p.referencia, esAbono: p.esAbono, valida, totales: p.totales, detected: p.detected, noReconocidas: p.noReconocidas });
+        } catch (e) {
+          fallos++; // no se guarda: se reintenta en la próxima sincronización
+        }
+      }
+      if (out.length) setComprasAuto((prev) => [...prev, ...out]);
+      const total = comprasAuto.length + out.length;
+      setFacturasMsg(`✓ ${total} facturas leídas${out.length ? ` (${out.length} nuevas)` : ""}${fallos ? ` · ${fallos} no se han podido leer` : ""}`);
+    } catch (e) {
+      setFacturasMsg(`⚠ Facturas: ${e.message}`);
+    } finally {
+      setFacturasLoading(false);
+    }
+  };
+  const comprasUnicas = useMemo(() => facturasUnicas(comprasAuto), [comprasAuto]);
+  const comprasLlegada = (f) => comprasLlegadaMan[f.id] || llegadaPorDefecto(f.expedicion || f.fecha).iso;
+  const comprasTienda = (f) => comprasAsign[f.id] || f.tienda || null;
+  const comprasTramo = gestionFilasOk.map((f) => {
+    const p = gestionPeriodo(f);
+    const lista = comprasUnicas.filter((x) => x.valida && comprasTienda(x) === f.tienda && comprasLlegada(x) >= p.desde && comprasLlegada(x) <= p.hasta);
+    return { tienda: f.tienda, periodo: p, facturas: lista, totales: sumarCompras(lista) };
+  });
+  const comprasSinTienda = comprasUnicas.filter((x) => x.valida && !TIENDAS.slice(1).includes(comprasTienda(x)));
 
   const handleRemoveInventarioFile = (cual, fileName) => {
     const setFiles = cual === "inicial" ? setInvInicialFiles : setInvFinalFiles;
@@ -3018,6 +3225,9 @@ function CosteTeoricoApp() {
                   <label style={{ fontSize: 12, color: "#57534E" }}>Hoja de ventas del dashboard (pestañas "Venta Diaria" y "Table1")
                     <input type="text" value={ventasDashId} onChange={(e) => setVentasDashId(e.target.value)} style={{ width: "100%", border: "1px solid #E5E0D5", borderRadius: 7, padding: "6px 10px", fontSize: 12.5, marginTop: 3 }} />
                   </label>
+                  <label style={{ fontSize: 12, color: "#57534E" }}>Script de facturas del correo (URL que acaba en /exec)
+                    <input type="text" value={facturasUrl} onChange={(e) => setFacturasUrl(e.target.value)} style={{ width: "100%", border: "1px solid #E5E0D5", borderRadius: 7, padding: "6px 10px", fontSize: 12.5, marginTop: 3 }} />
+                  </label>
                 </div>
               </details>
               {ventasDashError && <div style={{ marginTop: 8, fontSize: 12.5, color: "#B91C1C" }}>⚠ Ventas: {ventasDashError}</div>}
@@ -3034,6 +3244,7 @@ function CosteTeoricoApp() {
                   {ventasDashManual.difieren.map((d) => `${d.tienda} ${_fmtIsoEs(d.fecha)}: ${_n2(d.dashboard)} vs ${_n2(d.manual)}`).join(" · ")}
                 </div>
               )}
+              {facturasMsg && <div style={{ marginTop: 8, fontSize: 12.5, color: /^⚠/.test(facturasMsg) ? "#B91C1C" : "#57534E" }}>{facturasMsg}</div>}
               {datosError && <div style={{ marginTop: 8, fontSize: 12.5, color: "#B91C1C" }}>⚠ {datosError}</div>}
               {datosAviso && <div style={{ marginTop: 8, fontSize: 12.5, color: "#92400E" }}>⚠ {datosAviso}</div>}
               {datosCarga && !datosError && (
@@ -3447,6 +3658,115 @@ function CosteTeoricoApp() {
                   </div>
                 )}
 
+                {/* Compras del tramo (facturas del correo) */}
+                {!gestionEsConsumibles && gestionFilasOk.length > 0 && (
+                  <div style={{ border: "1px solid #E5E0D5", borderRadius: 10, padding: 14, background: "#fff", marginBottom: 14 }}>
+                    <div style={{ fontWeight: 700, fontSize: 13, marginBottom: 8 }}>Compras del tramo (facturas del correo)</div>
+                    {comprasAuto.length === 0 ? (
+                      <div style={{ fontSize: 12.5, color: "#78716C" }}>
+                        {facturasUrl ? "Todavía no se ha leído ninguna factura. Pulsa \"Actualizar\" arriba." : "Falta la URL del script de facturas (Gestión → \"Cambiar las hojas de origen\"). Cuando esté, las facturas del correo se leen solas."}
+                      </div>
+                    ) : (
+                      <>
+                        <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12.5 }}>
+                          <thead>
+                            <tr style={{ textAlign: "left", color: "#78716C", borderBottom: "1px solid #ECE4D6" }}>
+                              <th style={{ padding: "5px 6px" }}>Tienda</th>
+                              <th style={{ padding: "5px 6px" }}>Periodo</th>
+                              <th style={{ padding: "5px 6px", textAlign: "right" }}>Facturas</th>
+                              <th style={{ padding: "5px 6px", textAlign: "right" }}>Litros</th>
+                              <th style={{ padding: "5px 6px", textAlign: "right" }}>Macarons</th>
+                              <th style={{ padding: "5px 6px", textAlign: "right" }}>Grandiosos</th>
+                              <th style={{ padding: "5px 6px", textAlign: "right" }}>Gofres</th>
+                              <th style={{ padding: "5px 6px", textAlign: "right" }}>Creps</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {comprasTramo.map((c) => (
+                              <tr key={c.tienda} style={{ borderBottom: "1px solid #F3EEE4" }} title={c.facturas.map((x) => `${x.numero} (llega ${_fmtIsoEs(comprasLlegada(x))})`).join(" · ")}>
+                                <td style={{ padding: "5px 6px", fontWeight: 600 }}>{c.tienda}</td>
+                                <td style={{ padding: "5px 6px" }}>{_fmtIsoEs(c.periodo.desde)} – {_fmtIsoEs(c.periodo.hasta)}</td>
+                                <td style={{ padding: "5px 6px", textAlign: "right" }}>{c.facturas.length}</td>
+                                <td style={{ padding: "5px 6px", textAlign: "right" }}>{_n2(c.totales.litrosHelado)}</td>
+                                <td style={{ padding: "5px 6px", textAlign: "right" }}>{_n2(c.totales.macarons)}</td>
+                                <td style={{ padding: "5px 6px", textAlign: "right" }}>{_n2(c.totales.macaronsGrandiosos)}</td>
+                                <td style={{ padding: "5px 6px", textAlign: "right" }}>{_n2(c.totales.gofres)}</td>
+                                <td style={{ padding: "5px 6px", textAlign: "right" }}>{_n2(c.totales.creps)}</td>
+                              </tr>
+                            ))}
+                            {comprasTramo.length > 1 && (() => { const t = sumarCompras(comprasTramo.flatMap((c) => c.facturas)); return (
+                              <tr style={{ fontWeight: 700, background: "#FAF6EE" }}>
+                                <td style={{ padding: "5px 6px" }} colSpan={2}>Total</td>
+                                <td style={{ padding: "5px 6px", textAlign: "right" }}>{comprasTramo.reduce((a, c) => a + c.facturas.length, 0)}</td>
+                                <td style={{ padding: "5px 6px", textAlign: "right" }}>{_n2(t.litrosHelado)}</td>
+                                <td style={{ padding: "5px 6px", textAlign: "right" }}>{_n2(t.macarons)}</td>
+                                <td style={{ padding: "5px 6px", textAlign: "right" }}>{_n2(t.macaronsGrandiosos)}</td>
+                                <td style={{ padding: "5px 6px", textAlign: "right" }}>{_n2(t.gofres)}</td>
+                                <td style={{ padding: "5px 6px", textAlign: "right" }}>{_n2(t.creps)}</td>
+                              </tr>
+                            ); })()}
+                          </tbody>
+                        </table>
+                        <div style={{ fontSize: 11.5, color: "#A8A29E", marginTop: 8 }}>
+                          Cada factura cuenta en la tienda de su "Adresse de livraison" y en la fecha de su albarán. Al cargar el tramo en Coste Real, estas compras sustituyen a las que haya.
+                        </div>
+                      </>
+                    )}
+                    {comprasUnicas.some((x) => x.valida) && (
+                      <details style={{ marginTop: 10 }}>
+                        <summary style={{ fontSize: 12.5, color: "#57534E", cursor: "pointer", fontWeight: 600 }}>
+                          Fecha de llegada de cada factura{comprasUnicas.filter((x) => x.valida && !comprasLlegadaMan[x.id] && !llegadaPorDefecto(x.expedicion || x.fecha).regla).length > 0 ? ` · ⚠ ${comprasUnicas.filter((x) => x.valida && !comprasLlegadaMan[x.id] && !llegadaPorDefecto(x.expedicion || x.fecha).regla).length} sin regla (expedición en martes/miércoles…): revísalas` : ""}
+                        </summary>
+                        <div style={{ fontSize: 11.5, color: "#A8A29E", margin: "6px 0" }}>Por defecto: expedición en lunes → llega el viernes; en viernes → llega el martes. En otros días no hay regla: se usa la fecha de expedición hasta que la cambies. Cambia la fecha y pulsa la ✕ para volver a la automática.</div>
+                        <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
+                          <thead><tr style={{ textAlign: "left", color: "#78716C" }}><th style={{ padding: "3px 6px" }}>Factura</th><th style={{ padding: "3px 6px" }}>Tienda</th><th style={{ padding: "3px 6px" }}>Expedición</th><th style={{ padding: "3px 6px" }}>Llegada</th><th /></tr></thead>
+                          <tbody>
+                            {comprasUnicas.filter((x) => x.valida).slice().sort((a, b) => (b.expedicion || b.fecha).localeCompare(a.expedicion || a.fecha)).slice(0, 150).map((x) => {
+                              const exp = x.expedicion || x.fecha; const man = comprasLlegadaMan[x.id]; const def = llegadaPorDefecto(exp);
+                              const dia = (iso) => ["dom", "lun", "mar", "mié", "jue", "vie", "sáb"][new Date(iso + "T12:00:00").getDay()];
+                              return (
+                                <tr key={x.id} style={{ borderBottom: "1px solid #F3EEE4" }}>
+                                  <td style={{ padding: "3px 6px" }}>{x.numero}</td>
+                                  <td style={{ padding: "3px 6px", color: "#78716C" }}>{comprasTienda(x) || "—"}</td>
+                                  <td style={{ padding: "3px 6px" }}>{dia(exp)} {_fmtIsoEs(exp)}</td>
+                                  <td style={{ padding: "3px 6px" }}>
+                                    <input type="date" value={comprasLlegada(x)} onChange={(e) => { const v = e.target.value; setComprasLlegadaMan((m) => { const n = { ...m }; if (!v || v === def.iso) delete n[x.id]; else n[x.id] = v; return n; }); }} style={{ border: "1px solid " + (man ? "#B45309" : !def.regla ? "#F59E0B" : "#E5E0D5"), borderRadius: 6, padding: "2px 5px", fontSize: 12 }} />
+                                    <span style={{ fontSize: 11, color: "#A8A29E", marginLeft: 4 }}>{comprasLlegada(x) ? dia(comprasLlegada(x)) : ""}{man ? " · manual" : !def.regla ? " · sin regla" : ""}</span>
+                                  </td>
+                                  <td>{man && <button onClick={() => setComprasLlegadaMan((m) => { const n = { ...m }; delete n[x.id]; return n; })} style={{ background: "none", border: "none", color: "#B91C1C", cursor: "pointer" }} title="Volver a la fecha automática">✕</button>}</td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </details>
+                    )}
+                    {comprasSinTienda.length > 0 && (
+                      <details style={{ marginTop: 10 }}>
+                        <summary style={{ fontSize: 12.5, color: "#92400E", cursor: "pointer", fontWeight: 600 }}>{comprasSinTienda.length} facturas sin tienda (almacén u otra entrega): asígnalas si quieres que cuenten</summary>
+                        <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12, marginTop: 6 }}>
+                          <tbody>
+                            {comprasSinTienda.slice().sort((a, b) => comprasLlegada(b).localeCompare(comprasLlegada(a))).slice(0, 80).map((x) => (
+                              <tr key={x.id} style={{ borderBottom: "1px solid #F3EEE4" }}>
+                                <td style={{ padding: "4px 6px" }}>{x.numero}</td>
+                                <td style={{ padding: "4px 6px" }}>{_fmtIsoEs(comprasLlegada(x))}</td>
+                                <td style={{ padding: "4px 6px", color: "#78716C" }}>{x.entrega || "—"}</td>
+                                <td style={{ padding: "4px 6px", textAlign: "right", color: "#78716C" }}>{_n2(x.totales.litrosHelado)} L · {_n2(x.totales.macarons + x.totales.macaronsGrandiosos)} mac. · {_n2(x.totales.gofres)} gofr. · {_n2(x.totales.creps)} crep.</td>
+                                <td style={{ padding: "4px 6px" }}>
+                                  <select value={comprasAsign[x.id] || ""} onChange={(e) => setComprasAsign((m) => { const n = { ...m }; if (e.target.value) n[x.id] = e.target.value; else delete n[x.id]; return n; })} style={{ border: "1px solid #E5E0D5", borderRadius: 6, padding: "2px 5px", fontSize: 12 }}>
+                                    <option value="">sin asignar</option>
+                                    {TIENDAS.slice(1).map((t) => <option key={t} value={t}>{t}</option>)}
+                                  </select>
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </details>
+                    )}
+                  </div>
+                )}
+
                 {/* Consumibles */}
                 {!gestionEsConsumibles && datosConsumibles.length > 0 && gestionFilasOk.length > 0 && (
                   <div style={{ border: "1px solid #E5E0D5", borderRadius: 10, padding: 14, background: "#fff", marginBottom: 14 }}>
@@ -3484,7 +3804,19 @@ function CosteTeoricoApp() {
                 {/* Ventas guardadas que cubren el tramo */}
                 {gestionFilasOk.length > 0 && (
                   <div style={{ border: "1px solid #E5E0D5", borderRadius: 10, padding: 14, background: "#fff", marginBottom: 14 }}>
-                    <div style={{ fontWeight: 700, fontSize: 13, marginBottom: 8 }}>Ventas guardadas que cubren el tramo</div>
+                    <div style={{ fontWeight: 700, fontSize: 13, marginBottom: 8 }}>Ventas por producto del tramo</div>
+                    <div style={{ marginBottom: 10 }}>
+                      <label
+                        htmlFor="gestion-ventas-tramo"
+                        style={{ display: "inline-flex", alignItems: "center", gap: 8, cursor: "pointer", background: "#FEF3E7", border: "1px solid #F5D9AE", borderRadius: 9, padding: "8px 14px", fontSize: 13, fontWeight: 600, color: "#92400E" }}
+                      >
+                        📎 Subir el Excel de ventas de este tramo
+                      </label>
+                      <input id="gestion-ventas-tramo" type="file" accept=".xls,.xlsx" multiple onChange={handleVentasDelTramo} style={{ display: "none" }} />
+                      <div style={{ fontSize: 11.5, color: "#A8A29E", marginTop: 4 }}>El periodo no se escribe: se toma del tramo elegido (cada tienda entre sus recuentos). Se queda guardado y se carga en el análisis.</div>
+                      {gestionVentasMsg && <div style={{ marginTop: 6, fontSize: 12.5, color: /^✓/.test(gestionVentasMsg) ? "#166534" : "#92400E" }}>{gestionVentasMsg}</div>}
+                    </div>
+                    <div style={{ fontWeight: 700, fontSize: 12.5, marginBottom: 6 }}>Archivos guardados que cubren el tramo</div>
                     {ventasBiblioteca.length === 0 ? (
                       <div style={{ fontSize: 12.5, color: "#78716C" }}>No hay Excel de ventas guardados. Súbelos en la pestaña "Ventas por periodo" indicando sus fechas.</div>
                     ) : (
