@@ -492,7 +492,7 @@ const HEADER_WORDS = ["producto", "articulo", "artículo", "item", "nombretienda
 
 // Sube este número cada vez que se publique un cambio, para poder comprobar a simple
 // vista (pie de página) si el navegador está sirviendo la versión desplegada más reciente.
-const IL_COSTO_VERSION = "2025-09-20.26";
+const IL_COSTO_VERSION = "2025-09-20.27";
 
 // IDs de los Google Sheets de inventario semanal de congelados, uno por tienda. Cada uno
 // debe estar compartido como "Cualquier persona con el enlace puede ver" para que la lectura
@@ -1349,7 +1349,7 @@ async function extractPdfTextFromBuffer(buf) {
 // del Gmail y los expone con un token; Il Costo los baja, los lee con parseFacturaText y los reparte
 // por tienda (según "Adresse de livraison") y fecha (albarán).
 // ---------------------------------------------------------------------------
-const FACTURAS_URL = ""; // URL /exec de la aplicación web "Il Costo - Facturas"
+const FACTURAS_URL = "https://script.google.com/macros/s/AKfycby5cufXs9uf1NYqtpZdVC2wMQTgu2O8554Fwpag_SGJUm0YMWsp0zapoGl4GgjwqzpF/exec"; // URL /exec de la aplicación web "Il Costo - Facturas"
 const FACTURAS_TOKEN = "097962a01671267fc525a5d0ef5d4d21";
 
 function tiendaDeEntrega(nombre) {
@@ -2888,6 +2888,13 @@ function CosteTeoricoApp() {
     const l = cpSel.filter((x) => (TIENDAS.slice(1).includes(comprasTienda(x)) ? comprasTienda(x) : "Sin tienda") === t);
     return { tienda: t, n: l.length, t: sumarCompras(l) };
   }).filter((r) => r.n > 0);
+  const autoComprasRef = useRef(false);
+  useEffect(() => {
+    if (activeTab === "compras" && loaded && !autoComprasRef.current && String(facturasUrl || "").trim()) {
+      autoComprasRef.current = true;
+      handleSincronizarFacturas();
+    }
+  }, [activeTab, loaded, facturasUrl]);
   const handleCpAtajo = (k) => {
     const ref = cpLlegadas.length ? cpLlegadas[cpLlegadas.length - 1] : "";
     if (!ref) return;
