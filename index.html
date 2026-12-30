@@ -492,7 +492,7 @@ const HEADER_WORDS = ["producto", "articulo", "artículo", "item", "nombretienda
 
 // Sube este número cada vez que se publique un cambio, para poder comprobar a simple
 // vista (pie de página) si el navegador está sirviendo la versión desplegada más reciente.
-const IL_COSTO_VERSION = "2025-09-20.28";
+const IL_COSTO_VERSION = "2025-09-20.30";
 
 // IDs de los Google Sheets de inventario semanal de congelados, uno por tienda. Cada uno
 // debe estar compartido como "Cualquier persona con el enlace puede ver" para que la lectura
@@ -1381,13 +1381,14 @@ function extraerMetaFactura(rawLines, text) {
   return { numero, fecha, expedicion, fechaFactura, entrega, tienda: tiendaDeEntrega(entrega), referencia: mc ? mc[5].trim() : "", esAbono };
 }
 
-// Llegada por defecto según el día de la "Date d'expédition": lunes → viernes (+4), viernes → martes (+4).
+// Llegada por defecto según el día de la "Date d'expédition": lunes → viernes (+4), miércoles → martes siguiente (+6), viernes → martes (+4).
 // Otros días no tienen regla: se usa la propia fecha de expedición y se marca para revisar.
 function llegadaPorDefecto(expIso) {
   if (!expIso) return { iso: "", regla: false };
   const dow = new Date(expIso + "T12:00:00").getDay();
   if (dow === 1) return { iso: _sumaDiasIso(expIso, 4), regla: true };
   if (dow === 5) return { iso: _sumaDiasIso(expIso, 4), regla: true };
+  if (dow === 3) return { iso: _sumaDiasIso(expIso, 6), regla: true }; // miércoles → martes siguiente
   return { iso: expIso, regla: false };
 }
 const _b64ToBytes = (b64) => {
@@ -1515,8 +1516,12 @@ function parseFacturaText(text) {
     const esCodigoGofre = refUp.startsWith("GAUFRE");
     const esCodigoCrep = refUp.startsWith("CREPE");
 
+    // Es HELADO si el código empieza por "$" (todo el helado del proveedor: $CAFFE5, $PEANUTS5…) o, sin "$", la
+    // designación dice glace/sorbet/helado/gelato. Salsas, siropes, toppings y limpieza con "litros" son consumibles.
+    const esSalsa = /^TOP/.test(refUp) || /\b(salsa|sauce|sirop|sirope|topping|coulis|nappage)\b/i.test(designacion);
+    const esHelado = referencia.startsWith("$") || (!esSalsa && /\b(glace|glaces|sorbet|sorbete|helado|gelato)\b/i.test(designacion));
     let categoria = null, valor = null, detalle = "";
-    if (mLitros) {
+    if (mLitros && esHelado) {
       const tam = parseFloat(mLitros[1].replace(",", "."));
       categoria = "litrosHelado";
       valor = cantidad * tam;
@@ -3875,9 +3880,9 @@ function CosteTeoricoApp() {
                     {comprasUnicas.some((x) => x.valida) && (
                       <details style={{ marginTop: 10 }}>
                         <summary style={{ fontSize: 12.5, color: "#57534E", cursor: "pointer", fontWeight: 600 }}>
-                          Fecha de llegada de cada factura{comprasUnicas.filter((x) => x.valida && !comprasLlegadaMan[x.id] && !llegadaPorDefecto(x.expedicion || x.fecha).regla).length > 0 ? ` · ⚠ ${comprasUnicas.filter((x) => x.valida && !comprasLlegadaMan[x.id] && !llegadaPorDefecto(x.expedicion || x.fecha).regla).length} sin regla (expedición en martes/miércoles…): revísalas` : ""}
+                          Fecha de llegada de cada factura{comprasUnicas.filter((x) => x.valida && !comprasLlegadaMan[x.id] && !llegadaPorDefecto(x.expedicion || x.fecha).regla).length > 0 ? ` · ⚠ ${comprasUnicas.filter((x) => x.valida && !comprasLlegadaMan[x.id] && !llegadaPorDefecto(x.expedicion || x.fecha).regla).length} sin regla (expedición en martes…): revísalas` : ""}
                         </summary>
-                        <div style={{ fontSize: 11.5, color: "#A8A29E", margin: "6px 0" }}>Por defecto: expedición en lunes → llega el viernes; en viernes → llega el martes. En otros días no hay regla: se usa la fecha de expedición hasta que la cambies. Cambia la fecha y pulsa la ✕ para volver a la automática.</div>
+                        <div style={{ fontSize: 11.5, color: "#A8A29E", margin: "6px 0" }}>Por defecto: expedición en lunes → llega el viernes; en miércoles → el martes siguiente; en viernes → llega el martes. En martes, jueves y fin de semana no hay regla: se usa la fecha de expedición hasta que la cambies. Cambia la fecha y pulsa la ✕ para volver a la automática.</div>
                         <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
                           <thead><tr style={{ textAlign: "left", color: "#78716C" }}><th style={{ padding: "3px 6px" }}>Factura</th><th style={{ padding: "3px 6px" }}>Tienda</th><th style={{ padding: "3px 6px" }}>Expedición</th><th style={{ padding: "3px 6px" }}>Llegada</th><th /></tr></thead>
                           <tbody>
