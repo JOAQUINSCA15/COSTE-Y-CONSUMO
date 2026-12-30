@@ -492,7 +492,7 @@ const HEADER_WORDS = ["producto", "articulo", "artículo", "item", "nombretienda
 
 // Sube este número cada vez que se publique un cambio, para poder comprobar a simple
 // vista (pie de página) si el navegador está sirviendo la versión desplegada más reciente.
-const IL_COSTO_VERSION = "2025-09-20.27";
+const IL_COSTO_VERSION = "2025-09-20.28";
 
 // IDs de los Google Sheets de inventario semanal de congelados, uno por tienda. Cada uno
 // debe estar compartido como "Cualquier persona con el enlace puede ver" para que la lectura
@@ -1407,7 +1407,40 @@ async function _facturasApi(url, params) {
   return j;
 }
 const fetchFacturasLista = async (url) => (await _facturasApi(url, { action: "lista" })).facturas;
-const fetchFacturaPdf = async (url, id) => _b64ToBytes((await _facturasApi(url, { action: "pdf", id })).base64);
+async function fetchFacturasPdfs(url, ids) {
+  const j = await _facturasApi(url, { action: "pdfs", ids: ids.join(",") });
+  return j.pdfs.map((p) => ({ id: p.id, nombre: p.nombre, bytes: _b64ToBytes(p.base64) }));
+}
+async function guardarFacturasEnHoja(url, filas, reemplazar) {
+  const datos = filas.map((f) => ({ id: f.id, archivo: f.archivo, numero: f.numero, expedicion: f.expedicion, fechaFactura: f.fechaFactura, tienda: f.tienda, entrega: f.entrega, referencia: f.referencia, esAbono: f.esAbono, valida: f.valida, totales: f.totales, noReconocidas: (f.noReconocidas || []).slice(0, 3).map((n) => ({ designacion: String(n.designacion || "").slice(0, 40), cantidad: n.cantidad })) }));
+  const p = { action: "guardar", datos: JSON.stringify(datos) };
+  if (reemplazar) p.reemplazar = "1";
+  return _facturasApi(url, p);
+}
+// Pestaña "Facturas" de la hoja de datos → lista de facturas (una por fila)
+function parseFacturasGrid(grid) {
+  if (!grid || grid.length < 2) return [];
+  const cab = grid[0].map(_nzTraspaso);
+  const c = (n) => cab.indexOf(n);
+  const ix = { id: c("id archivo"), num: c("numero"), exp: c("expedicion"), ff: c("fecha factura"), ent: c("entrega"), ref: c("referencia"), ab: c("abono"), val: c("valida"), l: c("litros"), m: c("macarons"), g: c("mac. grandiosos"), go: c("gofres"), cr: c("creps"), ar: c("archivo"), nr: c("no reconocidas") };
+  const get = (row, i) => (i >= 0 && row[i] !== undefined ? String(row[i]).trim() : "");
+  const num = (row, i) => (get(row, i) === "" ? 0 : parseNumEs(get(row, i)));
+  const out = [];
+  for (let r = 1; r < grid.length; r++) {
+    const row = grid[r];
+    if (!row || !get(row, ix.id)) continue;
+    const exp = _fechaIsoDeTexto(get(row, ix.exp));
+    let nr = [];
+    try { nr = get(row, ix.nr) ? JSON.parse(get(row, ix.nr)) : []; } catch (e) {}
+    out.push({
+      id: get(row, ix.id), archivo: get(row, ix.ar), numero: get(row, ix.num), fecha: exp, expedicion: exp, fechaFactura: _fechaIsoDeTexto(get(row, ix.ff)),
+      entrega: get(row, ix.ent), tienda: tiendaDeEntrega(get(row, ix.ent)), referencia: get(row, ix.ref), esAbono: get(row, ix.ab).toUpperCase() === "SI",
+      valida: get(row, ix.val).toUpperCase() === "SI", detected: [], noReconocidas: nr,
+      totales: { litrosHelado: num(row, ix.l), macarons: num(row, ix.m), macaronsGrandiosos: num(row, ix.g), gofres: num(row, ix.go), creps: num(row, ix.cr) },
+    });
+  }
+  return out;
+}
 
 const sumarCompras = (facturas) => facturas.reduce((a, f) => {
   Object.keys(a).forEach((k) => { a[k] += (f.totales && f.totales[k]) || 0; });
@@ -2836,32 +2869,56 @@ function CosteTeoricoApp() {
     : [];
 
   // ---- Gestión: facturas de compra del correo ----
-  const handleSincronizarFacturas = async () => {
+  const handleSincronizarFacturas = async (opts) => {
     const url = String(facturasUrl || "").trim();
     if (!url) return;
+    const releer = !!(opts && opts.releer);
     setFacturasLoading(true);
-    setFacturasMsg("Buscando facturas nuevas…");
+    setFacturasMsg("Consultando la hoja de facturas…");
     try {
+      // 1) lo que ya está leído y guardado en la hoja "Facturas"
+      let enHoja = [];
+      try { enHoja = parseFacturasGrid(await fetchHojaPorScript(url, "Facturas")); }
+      catch (e) {
+        if (/pestana/.test(e.message)) throw new Error("el script de Apps Script es una versión antigua: Implementar → Gestionar implementaciones → lápiz → Nueva versión");
+        throw e;
+      }
+      setComprasAuto(enHoja);
+      // 2) PDF en la carpeta que aún no están en la hoja (o todos, si se pide releer)
       const lista = await fetchFacturasLista(url);
-      const conocidos = new Set(comprasAuto.map((f) => f.id));
-      const nuevas = lista.filter((x) => !conocidos.has(x.id));
-      const out = [];
-      let fallos = 0, n = 0;
-      for (const x of nuevas) {
-        n++;
-        setFacturasMsg(`Leyendo factura ${n}/${nuevas.length}…`);
-        try {
-          const bytes = await fetchFacturaPdf(url, x.id);
-          const p = parseFacturaText(await extractPdfTextFromBuffer(bytes));
-          const valida = !!p.numero && !p.esAbono && Object.values(p.totales).some((v) => v > 0);
-          out.push({ id: x.id, archivo: x.nombre, numero: p.numero || x.numero, fecha: p.fecha || x.fechaCorreo, expedicion: p.expedicion || p.fecha || x.fechaCorreo, entrega: p.entrega, tienda: p.tienda, referencia: p.referencia, esAbono: p.esAbono, valida, totales: p.totales, detected: p.detected, noReconocidas: p.noReconocidas });
-        } catch (e) {
-          fallos++; // no se guarda: se reintenta en la próxima sincronización
+      const hechos = new Set(enHoja.map((f) => f.id));
+      const pendientes = lista.filter((x) => releer || !hechos.has(x.id));
+      if (!pendientes.length) {
+        setFacturasMsg(`✓ ${enHoja.length} facturas en la hoja · al día`);
+        return;
+      }
+      let leidas = 0, fallos = 0;
+      const acumuladas = releer ? [] : enHoja.slice();
+      for (let i = 0; i < pendientes.length; i += 6) {
+        const lote = pendientes.slice(i, i + 6);
+        setFacturasMsg(`Leyendo facturas nuevas ${Math.min(i + lote.length, pendientes.length)}/${pendientes.length} (se guardan en la hoja: solo se hace una vez)…`);
+        const pdfs = await fetchFacturasPdfs(url, lote.map((x) => x.id));
+        const filas = [];
+        for (const pdf of pdfs) {
+          const x = lote.find((y) => y.id === pdf.id) || {};
+          try {
+            const p = parseFacturaText(await extractPdfTextFromBuffer(pdf.bytes));
+            const valida = !!p.numero && !p.esAbono && Object.values(p.totales).some((v) => v > 0);
+            filas.push({ id: pdf.id, archivo: pdf.nombre, numero: p.numero || x.numero, fecha: p.fecha || x.fechaCorreo, expedicion: p.expedicion || p.fecha || x.fechaCorreo, fechaFactura: p.fechaFactura, entrega: p.entrega, tienda: p.tienda, referencia: p.referencia, esAbono: p.esAbono, valida, totales: p.totales, noReconocidas: p.noReconocidas });
+          } catch (e) { fallos++; }
+        }
+        if (filas.length) {
+          await guardarFacturasEnHoja(url, filas, releer);
+          leidas += filas.length;
+          for (const f of filas) {
+            const k = acumuladas.findIndex((y) => y.id === f.id);
+            const ff = { ...f, detected: [], tienda: tiendaDeEntrega(f.entrega) };
+            if (k >= 0) acumuladas[k] = ff; else acumuladas.push(ff);
+          }
+          setComprasAuto(acumuladas.slice());
         }
       }
-      if (out.length) setComprasAuto((prev) => [...prev, ...out]);
-      const total = comprasAuto.length + out.length;
-      setFacturasMsg(`✓ ${total} facturas leídas${out.length ? ` (${out.length} nuevas)` : ""}${fallos ? ` · ${fallos} no se han podido leer` : ""}`);
+      setFacturasMsg(`✓ ${acumuladas.length} facturas en la hoja (${leidas} leídas ahora)${fallos ? ` · ${fallos} no se han podido leer` : ""}`);
     } catch (e) {
       setFacturasMsg(`⚠ Facturas: ${e.message}`);
     } finally {
@@ -3998,8 +4055,11 @@ function CosteTeoricoApp() {
                     {["Todas", ...TIENDAS.slice(1), "Sin tienda"].map((t) => <option key={t} value={t}>{t}</option>)}
                   </select>
                 </label>
-                <button onClick={handleSincronizarFacturas} disabled={facturasLoading || !String(facturasUrl || "").trim()} style={{ background: "#B45309", color: "#fff", border: "none", borderRadius: 8, padding: "7px 14px", fontSize: 13, fontWeight: 600, cursor: facturasLoading ? "wait" : "pointer", opacity: facturasLoading || !String(facturasUrl || "").trim() ? 0.5 : 1 }}>
-                  {facturasLoading ? "Leyendo…" : "↻ Leer facturas del correo"}
+                <button onClick={() => handleSincronizarFacturas()} disabled={facturasLoading || !String(facturasUrl || "").trim()} style={{ background: "#B45309", color: "#fff", border: "none", borderRadius: 8, padding: "7px 14px", fontSize: 13, fontWeight: 600, cursor: facturasLoading ? "wait" : "pointer", opacity: facturasLoading || !String(facturasUrl || "").trim() ? 0.5 : 1 }}>
+                  {facturasLoading ? "Leyendo…" : "↻ Actualizar facturas"}
+                </button>
+                <button onClick={() => { if (window.confirm("Se vuelven a leer todos los PDF y se sobrescriben las filas de la hoja \"Facturas\". Tarda unos minutos. ¿Seguro?")) handleSincronizarFacturas({ releer: true }); }} disabled={facturasLoading || !String(facturasUrl || "").trim()} title="Úsalo solo si se ha mejorado el lector de facturas" style={{ background: "#fff", color: "#78716C", border: "1px solid #E5E0D5", borderRadius: 8, padding: "7px 12px", fontSize: 12, cursor: "pointer" }}>
+                  Releer todos los PDF
                 </button>
               </div>
               <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 10 }}>
@@ -4015,7 +4075,7 @@ function CosteTeoricoApp() {
             </div>
 
             {comprasAuto.length === 0 ? (
-              <div style={{ fontSize: 13, color: "#78716C" }}>Todavía no hay facturas leídas. Pulsa "↻ Leer facturas del correo".</div>
+              <div style={{ fontSize: 13, color: "#78716C" }}>Todavía no hay facturas en la hoja. Pulsa "↻ Actualizar facturas".</div>
             ) : (
               <>
                 <div style={{ overflowX: "auto", border: "1px solid #E5E0D5", borderRadius: 10, background: "#fff" }}>
