@@ -492,7 +492,7 @@ const HEADER_WORDS = ["producto", "articulo", "artículo", "item", "nombretienda
 
 // Sube este número cada vez que se publique un cambio, para poder comprobar a simple
 // vista (pie de página) si el navegador está sirviendo la versión desplegada más reciente.
-const IL_COSTO_VERSION = "2025-09-20.25";
+const IL_COSTO_VERSION = "2025-09-20.26";
 
 // IDs de los Google Sheets de inventario semanal de congelados, uno por tienda. Cada uno
 // debe estar compartido como "Cualquier persona con el enlace puede ver" para que la lectura
@@ -1759,6 +1759,11 @@ function CosteTeoricoApp() {
   const [facturasUrl, setFacturasUrl] = useState(FACTURAS_URL);
   const [facturasLoading, setFacturasLoading] = useState(false);
   const [facturasMsg, setFacturasMsg] = useState("");
+  const [cpDesde, setCpDesde] = useState("");
+  const [cpHasta, setCpHasta] = useState("");
+  const [cpTienda, setCpTienda] = useState("Todas");
+  const [cpExcl, setCpExcl] = useState({}); // id -> true: desmarcadas
+  const [cpVerTodas, setCpVerTodas] = useState(false); // incluir abonos y facturas sin producto de helado/macarons/gofres/creps
   const [comprasLlegadaMan, setComprasLlegadaMan] = useState({}); // id -> fecha de llegada fijada a mano
   const [ventasDashId, setVentasDashId] = useState(GOOGLE_SHEET_VENTAS);
   const [ventasDash, setVentasDash] = useState([]);
@@ -2871,6 +2876,32 @@ function CosteTeoricoApp() {
     const lista = comprasUnicas.filter((x) => x.valida && comprasTienda(x) === f.tienda && comprasLlegada(x) >= p.desde && comprasLlegada(x) <= p.hasta);
     return { tienda: f.tienda, periodo: p, facturas: lista, totales: sumarCompras(lista) };
   });
+  const cpLlegadas = comprasUnicas.map((x) => comprasLlegada(x)).filter(Boolean).sort();
+  const cpHastaEf = cpHasta || (cpLlegadas.length ? cpLlegadas[cpLlegadas.length - 1] : "");
+  const cpDesdeEf = cpDesde || (cpHastaEf ? _sumaDiasIso(cpHastaEf, -29) : "");
+  const cpFilas = comprasUnicas
+    .filter((x) => (cpVerTodas || x.valida) && comprasLlegada(x) >= cpDesdeEf && comprasLlegada(x) <= cpHastaEf && (cpTienda === "Todas" || (cpTienda === "Sin tienda" ? !TIENDAS.slice(1).includes(comprasTienda(x)) : comprasTienda(x) === cpTienda)))
+    .sort((a, b) => comprasLlegada(a).localeCompare(comprasLlegada(b)) || String(a.numero).localeCompare(String(b.numero)));
+  const cpSel = cpFilas.filter((x) => !cpExcl[x.id] && x.valida);
+  const cpTotal = sumarCompras(cpSel);
+  const cpPorTienda = [...TIENDAS.slice(1), "Sin tienda"].map((t) => {
+    const l = cpSel.filter((x) => (TIENDAS.slice(1).includes(comprasTienda(x)) ? comprasTienda(x) : "Sin tienda") === t);
+    return { tienda: t, n: l.length, t: sumarCompras(l) };
+  }).filter((r) => r.n > 0);
+  const handleCpAtajo = (k) => {
+    const ref = cpLlegadas.length ? cpLlegadas[cpLlegadas.length - 1] : "";
+    if (!ref) return;
+    if (k === "7") { setCpHasta(ref); setCpDesde(_sumaDiasIso(ref, -6)); }
+    else if (k === "30") { setCpHasta(ref); setCpDesde(_sumaDiasIso(ref, -29)); }
+    else if (k === "mes") { setCpDesde(ref.slice(0, 8) + "01"); setCpHasta(ref); }
+    else if (k === "mesAnt") { const d = _dateDeIso(ref.slice(0, 8) + "01"); d.setDate(0); const fin = _isoLocal(d); setCpDesde(fin.slice(0, 8) + "01"); setCpHasta(fin); }
+    else if (k === "todo") { setCpDesde(cpLlegadas[0]); setCpHasta(ref); }
+  };
+  const handleCpCargarEnCosteReal = () => {
+    setFacturasConfirmadas(cpSel.map((x) => ({ fileName: `${x.numero} · ${comprasTienda(x) || "sin tienda"} · llega ${_fmtIsoEs(comprasLlegada(x))}`, detected: x.detected || [], ignoradas: [], noReconocidas: x.noReconocidas || [], totales: x.totales })));
+    setCompras(sumarCompras(cpSel));
+    setActiveTab("real");
+  };
   const comprasSinTienda = comprasUnicas.filter((x) => x.valida && !TIENDAS.slice(1).includes(comprasTienda(x)));
 
   const handleRemoveInventarioFile = (cual, fileName) => {
@@ -3230,6 +3261,7 @@ function CosteTeoricoApp() {
             ["real", "Coste Real"],
             ["ventas", "Ventas por periodo"],
             ["gestion", "Gestión"],
+            ["compras", "Compras"],
           ].map(([key, label]) => (
             <button
               key={key}
@@ -3251,7 +3283,7 @@ function CosteTeoricoApp() {
           ))}
         </div>
 
-        {!results && activeTab !== "ventas" && activeTab !== "gestion" && (
+        {!results && activeTab !== "ventas" && activeTab !== "gestion" && activeTab !== "compras" && (
           <div style={{ background: "#FEF3E7", border: "1px solid #F5D9AE", borderRadius: 10, padding: "14px 16px", fontSize: 13.5, color: "#92400E", marginBottom: 22 }}>
             Pega o carga las ventas del mes arriba y pulsa <b>"Calcular coste teórico"</b> para ver esta pestaña
             {activeTab === "real" ? " (\"Coste Real\" también necesita las ventas, para poder compararlas con el inventario)" : ""}.
@@ -3935,6 +3967,123 @@ function CosteTeoricoApp() {
                 </div>
                   </>
                 )}
+              </>
+            )}
+          </div>
+        )}
+
+        {/* Pestaña: Compras (facturas del correo por fecha de llegada) */}
+        {activeTab === "compras" && (
+          <div style={{ marginBottom: 28 }}>
+            <p style={{ fontSize: 13, color: "#78716C", marginBottom: 14 }}>
+              Elige las fechas y verás las facturas de proveedor que <b>llegaron</b> entre ellas (la llegada se calcula desde la fecha de expedición, y puedes corregirla aquí). Desmarca las que no quieras contar y carga la selección en Coste Real.
+            </p>
+            <div style={{ border: "1px solid #E5E0D5", borderRadius: 10, padding: 14, background: "#fff", marginBottom: 14 }}>
+              <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "flex-end" }}>
+                <label style={{ fontSize: 12, color: "#57534E" }}>Llegadas desde<br />
+                  <input type="date" value={cpDesdeEf} onChange={(e) => setCpDesde(e.target.value)} style={{ border: "1px solid #E5E0D5", borderRadius: 7, padding: "5px 8px", fontSize: 13 }} />
+                </label>
+                <label style={{ fontSize: 12, color: "#57534E" }}>hasta (incluida)<br />
+                  <input type="date" value={cpHastaEf} onChange={(e) => setCpHasta(e.target.value)} style={{ border: "1px solid #E5E0D5", borderRadius: 7, padding: "5px 8px", fontSize: 13 }} />
+                </label>
+                <label style={{ fontSize: 12, color: "#57534E" }}>Tienda<br />
+                  <select value={cpTienda} onChange={(e) => setCpTienda(e.target.value)} style={{ border: "1px solid #E5E0D5", borderRadius: 7, padding: "5px 8px", fontSize: 13 }}>
+                    {["Todas", ...TIENDAS.slice(1), "Sin tienda"].map((t) => <option key={t} value={t}>{t}</option>)}
+                  </select>
+                </label>
+                <button onClick={handleSincronizarFacturas} disabled={facturasLoading || !String(facturasUrl || "").trim()} style={{ background: "#B45309", color: "#fff", border: "none", borderRadius: 8, padding: "7px 14px", fontSize: 13, fontWeight: 600, cursor: facturasLoading ? "wait" : "pointer", opacity: facturasLoading || !String(facturasUrl || "").trim() ? 0.5 : 1 }}>
+                  {facturasLoading ? "Leyendo…" : "↻ Leer facturas del correo"}
+                </button>
+              </div>
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 10 }}>
+                {[["7", "Últimos 7 días"], ["30", "Últimos 30 días"], ["mes", "Este mes"], ["mesAnt", "Mes anterior"], ["todo", "Todas"]].map(([k, l]) => (
+                  <button key={k} onClick={() => handleCpAtajo(k)} style={{ background: "#FEF3E7", border: "1px solid #F5D9AE", color: "#92400E", borderRadius: 14, padding: "3px 11px", fontSize: 12, cursor: "pointer" }}>{l}</button>
+                ))}
+                <label style={{ fontSize: 12, color: "#57534E", marginLeft: 8, display: "flex", alignItems: "center", gap: 4 }}>
+                  <input type="checkbox" checked={cpVerTodas} onChange={(e) => setCpVerTodas(e.target.checked)} /> mostrar también abonos y facturas sin productos contables
+                </label>
+              </div>
+              {facturasMsg && <div style={{ marginTop: 8, fontSize: 12.5, color: /^⚠/.test(facturasMsg) ? "#B91C1C" : "#57534E" }}>{facturasMsg}</div>}
+              {!String(facturasUrl || "").trim() && <div style={{ marginTop: 8, fontSize: 12.5, color: "#92400E" }}>Falta la URL del script de facturas (Gestión → "Cambiar las hojas de origen").</div>}
+            </div>
+
+            {comprasAuto.length === 0 ? (
+              <div style={{ fontSize: 13, color: "#78716C" }}>Todavía no hay facturas leídas. Pulsa "↻ Leer facturas del correo".</div>
+            ) : (
+              <>
+                <div style={{ overflowX: "auto", border: "1px solid #E5E0D5", borderRadius: 10, background: "#fff" }}>
+                  <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12.5 }}>
+                    <thead>
+                      <tr style={{ textAlign: "left", color: "#78716C", background: "#FAF6EE" }}>
+                        <th style={{ padding: "7px 8px" }}></th>
+                        <th style={{ padding: "7px 8px" }}>Factura</th>
+                        <th style={{ padding: "7px 8px" }}>Tienda</th>
+                        <th style={{ padding: "7px 8px" }}>Expedición</th>
+                        <th style={{ padding: "7px 8px" }}>Llegada</th>
+                        <th style={{ padding: "7px 8px", textAlign: "right" }}>Litros</th>
+                        <th style={{ padding: "7px 8px", textAlign: "right" }}>Macarons</th>
+                        <th style={{ padding: "7px 8px", textAlign: "right" }}>Grandiosos</th>
+                        <th style={{ padding: "7px 8px", textAlign: "right" }}>Gofres</th>
+                        <th style={{ padding: "7px 8px", textAlign: "right" }}>Creps</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {cpFilas.length === 0 && <tr><td colSpan={10} style={{ padding: 14, color: "#78716C" }}>Ninguna factura llegó entre esas fechas.</td></tr>}
+                      {cpFilas.map((x) => {
+                        const exp = x.expedicion || x.fecha; const man = comprasLlegadaMan[x.id]; const def = llegadaPorDefecto(exp);
+                        const dia = (iso) => ["dom", "lun", "mar", "mié", "jue", "vie", "sáb"][new Date(iso + "T12:00:00").getDay()];
+                        const off = cpExcl[x.id] || !x.valida;
+                        return (
+                          <tr key={x.id} style={{ borderTop: "1px solid #F3EEE4", opacity: off ? 0.45 : 1 }} title={x.entrega || ""}>
+                            <td style={{ padding: "5px 8px" }}>
+                              <input type="checkbox" disabled={!x.valida} checked={!off} onChange={(e) => setCpExcl((m) => { const n = { ...m }; if (e.target.checked) delete n[x.id]; else n[x.id] = true; return n; })} />
+                            </td>
+                            <td style={{ padding: "5px 8px", fontWeight: 600 }}>{x.numero}{x.esAbono ? " (abono)" : !x.valida ? " (sin productos)" : ""}</td>
+                            <td style={{ padding: "5px 8px" }}>
+                              <select value={comprasAsign[x.id] || x.tienda || ""} onChange={(e) => setComprasAsign((m) => { const n = { ...m }; if (e.target.value && e.target.value !== x.tienda) n[x.id] = e.target.value; else delete n[x.id]; return n; })} style={{ border: "1px solid #E5E0D5", borderRadius: 6, padding: "2px 4px", fontSize: 12 }}>
+                                <option value="">{x.entrega ? `(${x.entrega.replace(/^AMORINO\s+/i, "")})` : "sin asignar"}</option>
+                                {TIENDAS.slice(1).map((t) => <option key={t} value={t}>{t}</option>)}
+                              </select>
+                            </td>
+                            <td style={{ padding: "5px 8px", whiteSpace: "nowrap" }}>{dia(exp)} {_fmtIsoEs(exp)}</td>
+                            <td style={{ padding: "5px 8px", whiteSpace: "nowrap" }}>
+                              <input type="date" value={comprasLlegada(x)} onChange={(e) => { const v = e.target.value; setComprasLlegadaMan((m) => { const n = { ...m }; if (!v || v === def.iso) delete n[x.id]; else n[x.id] = v; return n; }); }} style={{ border: "1px solid " + (man ? "#B45309" : !def.regla ? "#F59E0B" : "#E5E0D5"), borderRadius: 6, padding: "2px 4px", fontSize: 12 }} />
+                              <span style={{ fontSize: 11, color: "#A8A29E", marginLeft: 4 }}>{comprasLlegada(x) ? dia(comprasLlegada(x)) : ""}{man ? " · manual" : !def.regla ? " · sin regla" : ""}</span>
+                            </td>
+                            <td style={{ padding: "5px 8px", textAlign: "right" }}>{_n2(x.totales.litrosHelado)}</td>
+                            <td style={{ padding: "5px 8px", textAlign: "right" }}>{_n2(x.totales.macarons)}</td>
+                            <td style={{ padding: "5px 8px", textAlign: "right" }}>{_n2(x.totales.macaronsGrandiosos)}</td>
+                            <td style={{ padding: "5px 8px", textAlign: "right" }}>{_n2(x.totales.gofres)}</td>
+                            <td style={{ padding: "5px 8px", textAlign: "right" }}>{_n2(x.totales.creps)}</td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                    <tfoot>
+                      <tr style={{ fontWeight: 700, background: "#FAF6EE", borderTop: "2px solid #ECE4D6" }}>
+                        <td colSpan={5} style={{ padding: "7px 8px" }}>Selección: {cpSel.length} facturas</td>
+                        <td style={{ padding: "7px 8px", textAlign: "right" }}>{_n2(cpTotal.litrosHelado)}</td>
+                        <td style={{ padding: "7px 8px", textAlign: "right" }}>{_n2(cpTotal.macarons)}</td>
+                        <td style={{ padding: "7px 8px", textAlign: "right" }}>{_n2(cpTotal.macaronsGrandiosos)}</td>
+                        <td style={{ padding: "7px 8px", textAlign: "right" }}>{_n2(cpTotal.gofres)}</td>
+                        <td style={{ padding: "7px 8px", textAlign: "right" }}>{_n2(cpTotal.creps)}</td>
+                      </tr>
+                    </tfoot>
+                  </table>
+                </div>
+                {cpPorTienda.length > 1 && (
+                  <div style={{ marginTop: 10, fontSize: 12.5, color: "#57534E" }}>
+                    {cpPorTienda.map((r) => (
+                      <div key={r.tienda}><b>{r.tienda}</b> · {r.n} fact. · {_n2(r.t.litrosHelado)} L · {_n2(r.t.macarons + r.t.macaronsGrandiosos)} macarons · {_n2(r.t.gofres)} gofres · {_n2(r.t.creps)} creps</div>
+                    ))}
+                  </div>
+                )}
+                <div style={{ marginTop: 14, display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+                  <button onClick={handleCpCargarEnCosteReal} disabled={cpSel.length === 0} style={{ background: "#B45309", color: "#fff", border: "none", borderRadius: 9, padding: "10px 20px", fontSize: 14, fontWeight: 700, cursor: cpSel.length ? "pointer" : "not-allowed", opacity: cpSel.length ? 1 : 0.5 }}>
+                    Cargar esta selección como compras en Coste Real →
+                  </button>
+                  <span style={{ fontSize: 12, color: "#A8A29E" }}>Sustituye las compras que haya en Coste Real. Las facturas de más de una tienda se suman juntas.</span>
+                </div>
               </>
             )}
           </div>
