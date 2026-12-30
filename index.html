@@ -1,18 +1,5 @@
-<!doctype html>
-<html lang="es">
-  <head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Il Costo · Amorino</title>
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js" crossorigin></script>
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js" crossorigin></script>
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js" crossorigin></script>
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.5/babel.min.js" crossorigin></script>
-  </head>
-  <body style="margin:0;">
-    <div id="root"></div>
-    <script type="text/babel" data-presets="react">
-const { useState, useMemo, useEffect, useCallback, useRef, Fragment } = React;
+import React, { useState, useMemo, useEffect, useCallback, useRef } from "react";
+import * as XLSX from "xlsx";
 
 // ---------------------------------------------------------------------------
 // Datos base: escandallos (ratio de coste = coste / precio de venta)
@@ -492,7 +479,7 @@ const HEADER_WORDS = ["producto", "articulo", "artículo", "item", "nombretienda
 
 // Sube este número cada vez que se publique un cambio, para poder comprobar a simple
 // vista (pie de página) si el navegador está sirviendo la versión desplegada más reciente.
-const IL_COSTO_VERSION = "2025-09-20.13";
+const IL_COSTO_VERSION = "2025-09-20.15";
 
 // IDs de los Google Sheets de inventario semanal de congelados, uno por tienda. Cada uno
 // debe estar compartido como "Cualquier persona con el enlace puede ver" para que la lectura
@@ -1147,6 +1134,63 @@ function coberturaVentasTienda(biblioteca, tienda, d0, d1) {
   return { total, cubiertos, archivos: aptos };
 }
 
+// ---------------------------------------------------------------------------
+// VENTA DIARIA del dashboard (hoja "Amorino Data", pestaña "Venta Diaria": Shop, Date, Venta Diaria Tienda, Nº tickets).
+// La cifra de la hoja es BRUTA (con IVA): la venta neta se obtiene dividiendo entre IVA_VENTA_DIARIA
+// (en la pestaña "Table 6" toda la venta va al 10 %: total/base = 1,10 en el 100 % de los días).
+// ---------------------------------------------------------------------------
+const GOOGLE_SHEET_VENTAS = "10M-nDp0_McsiShRHMHnjccJsb03avGDvPGwdY8cj598";
+const TAB_VENTA_DIARIA = "Venta Diaria";
+const IVA_VENTA_DIARIA = 1.10;
+
+const _tiendaCanonica = (t) => {
+  const k = _normTienda(t);
+  return TIENDAS.slice(1).find((x) => _nzTraspaso(x) === k) || String(t || "").replace(/^amorino\s+/i, "").trim();
+};
+
+function parseVentaDiariaGrid(grid) {
+  if (!grid || grid.length < 1) return [];
+  const cab = grid[0].map(_nzTraspaso);
+  const col = (n) => cab.findIndex((x) => x === n || x.startsWith(n));
+  const c = { shop: col("shop"), fecha: col("date"), venta: col("venta diaria tienda"), tickets: col("venta diaria num") };
+  if (c.shop < 0 || c.fecha < 0 || c.venta < 0) {
+    throw new Error('la pestaña "Venta Diaria" no tiene las cabeceras esperadas (Shop, Date, Venta Diaria Tienda)');
+  }
+  const get = (row, i) => (i >= 0 && row[i] !== undefined ? String(row[i]).trim() : "");
+  const mapa = new Map();
+  for (let r = 1; r < grid.length; r++) {
+    const row = grid[r];
+    if (!row) continue;
+    const fecha = _fechaIsoDeTexto(get(row, c.fecha));
+    const shop = get(row, c.shop);
+    const vTxt = get(row, c.venta).replace("€", "").trim();
+    if (!fecha || !shop || vTxt === "" || /^#/.test(vTxt)) continue;
+    const bruta = parseNumEs(vTxt);
+    if (!(bruta > 0)) continue;
+    const tienda = _tiendaCanonica(shop);
+    const tk = get(row, c.tickets);
+    // si una tienda y día aparecen repetidos en la hoja, vale la ÚLTIMA fila
+    mapa.set(`${tienda}|${fecha}`, { tienda, fecha, bruta, tickets: tk === "" || /^#/.test(tk) ? null : parseNumEs(tk) });
+  }
+  return Array.from(mapa.values()).sort((a, b) => a.fecha.localeCompare(b.fecha) || a.tienda.localeCompare(b.tienda));
+}
+
+async function fetchVentaDiariaGoogleSheet(docId) {
+  const { grid } = await fetchGoogleSheetFull(docId, TAB_VENTA_DIARIA, "A1:D6000");
+  return parseVentaDiariaGrid(grid);
+}
+
+// Venta de una tienda entre dos fechas ISO (ambas incluidas). neta = bruta / IVA_VENTA_DIARIA.
+function ventasTramoTienda(ventas, tienda, desde, hasta) {
+  const esperados = Math.max(0, _difDiasIso(hasta, desde) + 1);
+  const dias = new Map();
+  for (const v of ventas) if (v.tienda === tienda && v.fecha >= desde && v.fecha <= hasta) dias.set(v.fecha, v);
+  const faltan = [];
+  for (let i = 0; i < esperados; i++) { const d = _sumaDiasIso(desde, i); if (!dias.has(d)) faltan.push(d); }
+  const bruta = Array.from(dias.values()).reduce((a, v) => a + v.bruta, 0);
+  return { bruta, neta: bruta / IVA_VENTA_DIARIA, dias: dias.size, esperados, faltan };
+}
+
 async function extractPdfText(file) {
   const pdfjsLib = await loadPdfJs();
   const buf = await file.arrayBuffer();
@@ -1452,31 +1496,7 @@ function IngredientBreakdown({ detalle, colSpan }) {
   );
 }
 
-// ---------------------------------------------------------------------------
-// Almacenamiento persistente: localStorage del navegador (versión standalone).
-// En el artefacto de Claude.ai se usa window.storage; aquí, fuera de ese
-// entorno, usamos localStorage con la misma interfaz mínima que necesitamos.
-// ---------------------------------------------------------------------------
-const storage = {
-  async get(key) {
-    try {
-      const raw = window.localStorage.getItem(key);
-      return raw === null ? null : { value: raw };
-    } catch (e) {
-      return null;
-    }
-  },
-  async set(key, value) {
-    try {
-      window.localStorage.setItem(key, value);
-      return { key, value };
-    } catch (e) {
-      return null;
-    }
-  },
-};
-
-function CosteTeoricoApp() {
+export default function CosteTeoricoApp() {
   const [rawInput, setRawInput] = useState("");
   const [parsedRows, setParsedRows] = useState(null);
   const [skippedCount, setSkippedCount] = useState(0);
@@ -1507,6 +1527,13 @@ function CosteTeoricoApp() {
   const [gestionB, setGestionB] = useState(null);
   const [gestionCierre, setGestionCierre] = useState(true); // true: el recuento se hace al cierre del día
   const [gestionMsg, setGestionMsg] = useState("");
+  const [ventasDashId, setVentasDashId] = useState(GOOGLE_SHEET_VENTAS);
+  const [ventasDash, setVentasDash] = useState([]);
+  const [ventasDashCarga, setVentasDashCarga] = useState(null);
+  const [ventasDashLoading, setVentasDashLoading] = useState(false);
+  const [ventasDashError, setVentasDashError] = useState("");
+  const [ventasConsDesde, setVentasConsDesde] = useState(""); // "" = últimos 7 días disponibles
+  const [ventasConsHasta, setVentasConsHasta] = useState("");
 
   // --- Coste Real ---
   const [activeTab, setActiveTab] = useState("teorico"); // "teorico" | "real"
@@ -1624,44 +1651,48 @@ function CosteTeoricoApp() {
   useEffect(() => {
     (async () => {
       try {
-        const a = await storage.get("custom_aliases", false);
+        const a = await window.storage.get("custom_aliases", false);
         if (a && a.value) setCustomAliases(JSON.parse(a.value));
       } catch (e) {}
       try {
-        const r = await storage.get("ratio_overrides", false);
+        const r = await window.storage.get("ratio_overrides", false);
         if (r && r.value) setRatioOverrides(JSON.parse(r.value));
       } catch (e) {}
       try {
-        const im = await storage.get("il_costo_inv_inicial_manual", false);
+        const im = await window.storage.get("il_costo_inv_inicial_manual", false);
         if (im && im.value) setInvInicialManual(JSON.parse(im.value));
       } catch (e) {}
       try {
-        const fm = await storage.get("il_costo_inv_final_manual", false);
+        const fm = await window.storage.get("il_costo_inv_final_manual", false);
         if (fm && fm.value) setInvFinalManual(JSON.parse(fm.value));
       } catch (e) {}
       try {
-        const ifiles = await storage.get("il_costo_inv_inicial_files", false);
+        const ifiles = await window.storage.get("il_costo_inv_inicial_files", false);
         if (ifiles && ifiles.value) setInvInicialFiles(reviveInvFiles(JSON.parse(ifiles.value)));
       } catch (e) {}
       try {
-        const ffiles = await storage.get("il_costo_inv_final_files", false);
+        const ffiles = await window.storage.get("il_costo_inv_final_files", false);
         if (ffiles && ffiles.value) setInvFinalFiles(reviveInvFiles(JSON.parse(ffiles.value)));
       } catch (e) {}
       try {
-        const facts = await storage.get("il_costo_facturas_confirmadas", false);
+        const facts = await window.storage.get("il_costo_facturas_confirmadas", false);
         if (facts && facts.value) setFacturasConfirmadas(JSON.parse(facts.value));
       } catch (e) {}
       try {
-        const c = await storage.get("il_costo_compras", false);
+        const c = await window.storage.get("il_costo_compras", false);
         if (c && c.value) setCompras(JSON.parse(c.value));
       } catch (e) {}
       try {
-        const vb = await storage.get("il_costo_ventas_biblioteca", false);
+        const vb = await window.storage.get("il_costo_ventas_biblioteca", false);
         if (vb && vb.value) setVentasBiblioteca(JSON.parse(vb.value));
       } catch (e) {}
       try {
-        const ds = await storage.get("il_costo_datos_sheet_id", false);
+        const ds = await window.storage.get("il_costo_datos_sheet_id", false);
         if (ds && ds.value) setDatosSheetId(ds.value);
+      } catch (e) {}
+      try {
+        const vs = await window.storage.get("il_costo_ventas_dash_id", false);
+        if (vs && vs.value) setVentasDashId(vs.value);
       } catch (e) {}
       setLoaded(true);
     })();
@@ -1669,55 +1700,59 @@ function CosteTeoricoApp() {
 
   useEffect(() => {
     if (!loaded) return;
-    storage.set("il_costo_compras", JSON.stringify(compras), false).catch(() => {});
+    window.storage.set("il_costo_compras", JSON.stringify(compras), false).catch(() => {});
   }, [compras, loaded]);
 
   useEffect(() => {
     if (!loaded) return;
-    storage.set("il_costo_ventas_biblioteca", JSON.stringify(ventasBiblioteca), false).catch(() => {
+    window.storage.set("il_costo_ventas_biblioteca", JSON.stringify(ventasBiblioteca), false).catch(() => {
       setVentasMsg("⚠ No se ha podido guardar la biblioteca (¿almacenamiento del navegador lleno?). Descarga o elimina archivos antiguos.");
     });
   }, [ventasBiblioteca, loaded]);
 
   useEffect(() => {
     if (!loaded) return;
-    storage.set("il_costo_datos_sheet_id", datosSheetId, false).catch(() => {});
+    window.storage.set("il_costo_datos_sheet_id", datosSheetId, false).catch(() => {});
   }, [datosSheetId, loaded]);
+  useEffect(() => {
+    if (!loaded) return;
+    window.storage.set("il_costo_ventas_dash_id", ventasDashId, false).catch(() => {});
+  }, [ventasDashId, loaded]);
 
   // Guardar automáticamente inventarios (manual + archivos) y facturas confirmadas cuando cambian.
   // Se salta el primer render (antes de que termine de cargar lo persistido) para no sobrescribir con vacío.
   useEffect(() => {
     if (!loaded) return;
-    storage.set("il_costo_inv_inicial_manual", JSON.stringify(invInicialManual), false).catch(() => {});
+    window.storage.set("il_costo_inv_inicial_manual", JSON.stringify(invInicialManual), false).catch(() => {});
   }, [invInicialManual, loaded]);
   useEffect(() => {
     if (!loaded) return;
-    storage.set("il_costo_inv_final_manual", JSON.stringify(invFinalManual), false).catch(() => {});
+    window.storage.set("il_costo_inv_final_manual", JSON.stringify(invFinalManual), false).catch(() => {});
   }, [invFinalManual, loaded]);
   useEffect(() => {
     if (!loaded) return;
-    storage.set("il_costo_inv_inicial_files", JSON.stringify(invInicialFiles), false).catch(() => {});
+    window.storage.set("il_costo_inv_inicial_files", JSON.stringify(invInicialFiles), false).catch(() => {});
   }, [invInicialFiles, loaded]);
   useEffect(() => {
     if (!loaded) return;
-    storage.set("il_costo_inv_final_files", JSON.stringify(invFinalFiles), false).catch(() => {});
+    window.storage.set("il_costo_inv_final_files", JSON.stringify(invFinalFiles), false).catch(() => {});
   }, [invFinalFiles, loaded]);
   useEffect(() => {
     if (!loaded) return;
-    storage.set("il_costo_facturas_confirmadas", JSON.stringify(facturasConfirmadas), false).catch(() => {});
+    window.storage.set("il_costo_facturas_confirmadas", JSON.stringify(facturasConfirmadas), false).catch(() => {});
   }, [facturasConfirmadas, loaded]);
 
   const persistAliases = useCallback(async (next) => {
     setCustomAliases(next);
     try {
-      await storage.set("custom_aliases", JSON.stringify(next), false);
+      await window.storage.set("custom_aliases", JSON.stringify(next), false);
     } catch (e) {}
   }, []);
 
   const persistOverrides = useCallback(async (next) => {
     setRatioOverrides(next);
     try {
-      await storage.set("ratio_overrides", JSON.stringify(next), false);
+      await window.storage.set("ratio_overrides", JSON.stringify(next), false);
     } catch (e) {}
   }, []);
 
@@ -2412,9 +2447,46 @@ function CosteTeoricoApp() {
     const periodos = gestionFilasOk.map(gestionPeriodo);
     setTraspasosDesde(periodos.map((p) => p.desde).sort()[0]);
     setTraspasosHasta(periodos.map((p) => p.hasta).sort().slice(-1)[0]);
+    if (ventasDash.length) {
+      const totalNeta = gestionFilasOk.reduce((a, f) => { const p = gestionPeriodo(f); return a + ventasTramoTienda(ventasDash, f.tienda, p.desde, p.hasta).neta; }, 0);
+      if (totalNeta > 0) setVentaNetaManual(totalNeta.toFixed(2));
+    }
     setGestionMsg("");
     setActiveTab("real");
   };
+
+  // ---- Gestión: venta diaria del dashboard ----
+  const handleCargarVentasDashboard = async () => {
+    const id = _idDeHoja(ventasDashId);
+    if (!id) { setVentasDashError("Falta el enlace o ID de la hoja de ventas del dashboard."); return; }
+    setVentasDashLoading(true);
+    setVentasDashError("");
+    try {
+      const v = await fetchVentaDiariaGoogleSheet(id);
+      setVentasDash(v);
+      setVentasDashCarga(new Date());
+      if (v.length === 0) setVentasDashError('La pestaña "Venta Diaria" no tiene ninguna fila válida.');
+    } catch (e) {
+      setVentasDashError(e.message);
+    } finally {
+      setVentasDashLoading(false);
+    }
+  };
+  const handleCargarTodo = async () => {
+    const tareas = [handleCargarVentasDashboard()];
+    if (_idDeHoja(datosSheetId)) tareas.push(handleCargarDatos());
+    await Promise.all(tareas);
+  };
+  const ventasDashUltima = ventasDash.length ? ventasDash[ventasDash.length - 1].fecha : "";
+  const ventasConsHastaEf = ventasConsHasta || ventasDashUltima;
+  const ventasConsDesdeEf = ventasConsDesde || (ventasDashUltima ? _sumaDiasIso(ventasDashUltima, -6) : "");
+  const ventasConsTiendas = useMemo(
+    () => TIENDAS.slice(1).filter((t) => ventasDash.some((v) => v.tienda === t)),
+    [ventasDash]
+  );
+  const ventasConsFilas = ventasDashUltima && ventasConsDesdeEf && ventasConsHastaEf && ventasConsDesdeEf <= ventasConsHastaEf
+    ? ventasConsTiendas.map((t) => ({ tienda: t, ...ventasTramoTienda(ventasDash, t, ventasConsDesdeEf, ventasConsHastaEf) }))
+    : [];
 
   const handleRemoveInventarioFile = (cual, fileName) => {
     const setFiles = cual === "inicial" ? setInvInicialFiles : setInvFinalFiles;
@@ -2820,16 +2892,30 @@ function CosteTeoricoApp() {
                   style={{ flex: "1 1 320px", border: "1px solid #E5E0D5", borderRadius: 7, padding: "7px 10px", fontSize: 13 }}
                 />
                 <button
-                  onClick={handleCargarDatos}
-                  disabled={datosLoading}
+                  onClick={handleCargarTodo}
+                  disabled={datosLoading || ventasDashLoading}
                   style={{ background: "#B45309", color: "#fff", border: "none", borderRadius: 8, padding: "8px 16px", fontSize: 13, fontWeight: 600, cursor: datosLoading ? "wait" : "pointer", opacity: datosLoading ? 0.6 : 1 }}
                 >
-                  {datosLoading ? "Cargando…" : datosCarga ? "↻ Actualizar" : "Cargar datos"}
+                  {datosLoading || ventasDashLoading ? "Cargando…" : datosCarga || ventasDashCarga ? "↻ Actualizar" : "Cargar datos"}
                 </button>
               </div>
               <div style={{ fontSize: 11.5, color: "#A8A29E", marginTop: 6 }}>
                 La hoja debe estar compartida como "Cualquier persona con el enlace puede ver". Solo se usan filas con Estado = OK.
               </div>
+              <div style={{ marginTop: 10 }}>
+                <input
+                  type="text"
+                  value={ventasDashId}
+                  onChange={(e) => setVentasDashId(e.target.value)}
+                  placeholder="Enlace o ID de la hoja de ventas del dashboard"
+                  style={{ width: "100%", border: "1px solid #E5E0D5", borderRadius: 7, padding: "7px 10px", fontSize: 13 }}
+                />
+                <div style={{ fontSize: 11.5, color: "#A8A29E", marginTop: 4 }}>Hoja de ventas diarias (la de tu dashboard, pestaña "Venta Diaria").</div>
+              </div>
+              {ventasDashError && <div style={{ marginTop: 8, fontSize: 12.5, color: "#B91C1C" }}>⚠ Ventas: {ventasDashError}</div>}
+              {ventasDashCarga && !ventasDashError && (
+                <div style={{ marginTop: 8, fontSize: 12.5, color: "#57534E" }}>✓ Ventas diarias: {ventasDash.length} registros · último día {_fmtIsoEs(ventasDashUltima)}</div>
+              )}
               {datosError && <div style={{ marginTop: 8, fontSize: 12.5, color: "#B91C1C" }}>⚠ {datosError}</div>}
               {datosAviso && <div style={{ marginTop: 8, fontSize: 12.5, color: "#92400E" }}>⚠ {datosAviso}</div>}
               {datosCarga && !datosError && (
@@ -2839,8 +2925,146 @@ function CosteTeoricoApp() {
               )}
             </div>
 
+            {/* Venta neta del dashboard: consulta libre por fechas */}
+            <div style={{ border: "1px solid #E5E0D5", borderRadius: 10, padding: 14, background: "#fff", marginBottom: 14 }}>
+              <div style={{ fontWeight: 700, fontSize: 13, marginBottom: 8 }}>Venta neta del dashboard (sin IVA)</div>
+              {ventasDash.length === 0 ? (
+                <div style={{ fontSize: 12.5, color: "#78716C" }}>Pulsa "Cargar datos" para leer la venta diaria por tienda de la hoja del dashboard.</div>
+              ) : (
+                <>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 12, alignItems: "center", fontSize: 12.5, marginBottom: 10 }}>
+                    <label>Desde{" "}
+                      <input type="date" value={ventasConsDesdeEf} onChange={(e) => setVentasConsDesde(e.target.value)} style={{ border: "1px solid #E5E0D5", borderRadius: 6, padding: "3px 6px", fontSize: 12.5 }} />
+                    </label>
+                    <label>hasta{" "}
+                      <input type="date" value={ventasConsHastaEf} onChange={(e) => setVentasConsHasta(e.target.value)} style={{ border: "1px solid #E5E0D5", borderRadius: 6, padding: "3px 6px", fontSize: 12.5 }} />
+                    </label>
+                    {[["Ayer / último día", 0], ["Últimos 7 días", 6], ["Últimos 30 días", 29]].map(([label, n]) => (
+                      <button key={label} onClick={() => { setVentasConsDesde(_sumaDiasIso(ventasDashUltima, -n)); setVentasConsHasta(ventasDashUltima); }} style={{ background: "#FEF3E7", border: "1px solid #F5D9AE", color: "#92400E", borderRadius: 14, padding: "3px 11px", fontSize: 12, cursor: "pointer" }}>
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                  <div style={{ fontSize: 12, color: "#78716C", marginBottom: 8 }}>Último día con datos en la hoja: <b>{_fmtIsoEs(ventasDashUltima)}</b></div>
+                  {ventasConsFilas.length > 0 && (
+                    <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12.5 }}>
+                      <thead>
+                        <tr style={{ textAlign: "left", color: "#78716C", borderBottom: "1px solid #ECE4D6" }}>
+                          <th style={{ padding: "5px 6px" }}>Tienda</th>
+                          <th style={{ padding: "5px 6px", textAlign: "right" }}>Venta neta</th>
+                          <th style={{ padding: "5px 6px", textAlign: "right" }}>Venta bruta (con IVA)</th>
+                          <th style={{ padding: "5px 6px", textAlign: "right" }}>Días con dato</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {ventasConsFilas.map((f) => (
+                          <tr key={f.tienda} style={{ borderBottom: "1px solid #F3EEE4" }}>
+                            <td style={{ padding: "5px 6px", fontWeight: 600 }}>{f.tienda}</td>
+                            <td style={{ padding: "5px 6px", textAlign: "right" }}>{fmtEUR(f.neta)}</td>
+                            <td style={{ padding: "5px 6px", textAlign: "right", color: "#78716C" }}>{fmtEUR(f.bruta)}</td>
+                            <td style={{ padding: "5px 6px", textAlign: "right", color: f.dias === f.esperados ? "#166534" : "#B91C1C" }} title={f.faltan.length ? `Faltan: ${f.faltan.map(_fmtIsoEs).join(", ")}` : undefined}>{f.dias}/{f.esperados}</td>
+                          </tr>
+                        ))}
+                        <tr style={{ fontWeight: 700, background: "#FAF6EE" }}>
+                          <td style={{ padding: "5px 6px" }}>Total</td>
+                          <td style={{ padding: "5px 6px", textAlign: "right" }}>{fmtEUR(ventasConsFilas.reduce((a, f) => a + f.neta, 0))}</td>
+                          <td style={{ padding: "5px 6px", textAlign: "right" }}>{fmtEUR(ventasConsFilas.reduce((a, f) => a + f.bruta, 0))}</td>
+                          <td />
+                        </tr>
+                      </tbody>
+                    </table>
+                  )}
+                  <div style={{ fontSize: 11.5, color: "#A8A29E", marginTop: 8 }}>
+                    La hoja guarda la venta bruta; la neta se calcula dividiendo entre {IVA_VENTA_DIARIA.toFixed(2).replace(".", ",")} (todo va al 10 %). Si una tienda y día están repetidos en la hoja, se usa la última fila.
+                  </div>
+                </>
+              )}
+            </div>
+
             {datosRecuentos.length > 0 && (
               <>
+                {/* Inventarios disponibles (desplegable) */}
+                <details style={{ border: "1px solid #E5E0D5", borderRadius: 10, padding: "10px 14px", background: "#fff", marginBottom: 14 }}>
+                  <summary style={{ fontWeight: 700, fontSize: 13, cursor: "pointer" }}>
+                    Inventarios disponibles ({gestionPuntos.length} fechas de recuento · {datosConsumibles.length} inventarios de consumibles)
+                  </summary>
+                  <div style={{ marginTop: 12 }}>
+                    <div style={{ fontSize: 12, color: "#78716C", marginBottom: 6 }}>
+                      Recuento de congelados de cada tienda en cada fecha. <b>+C</b> = hay también inventario de consumibles (±3 días).
+                    </div>
+                    <div style={{ overflowX: "auto" }}>
+                      <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12.5 }}>
+                        <thead>
+                          <tr style={{ textAlign: "left", color: "#78716C", borderBottom: "1px solid #ECE4D6" }}>
+                            <th style={{ padding: "5px 6px" }}>Fecha de recuento</th>
+                            {gestionTiendasConDatos.map((t) => <th key={t} style={{ padding: "5px 6px" }}>{t}</th>)}
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {gestionPuntos.map((p) => (
+                            <tr key={p.id} style={{ borderBottom: "1px solid #F3EEE4", background: p.id === gestionIA || p.id === gestionIB ? "#FFF7E8" : "transparent" }}>
+                              <td style={{ padding: "5px 6px", fontWeight: 600 }}>
+                                {_etiquetaPunto(p)}
+                                {p.id === gestionIA && <span style={{ color: "#B45309", fontWeight: 400 }}> · inicio</span>}
+                                {p.id === gestionIB && <span style={{ color: "#B45309", fontWeight: 400 }}> · fin</span>}
+                              </td>
+                              {gestionTiendasConDatos.map((t) => {
+                                const r = p.porTienda[t];
+                                if (!r) return <td key={t} style={{ padding: "5px 6px", color: "#C9C2B5" }}>—</td>;
+                                const c = consumiblesCercano(datosConsumibles, t, r.fecha);
+                                return (
+                                  <td key={t} style={{ padding: "5px 6px", whiteSpace: "nowrap" }} title={`${_n2(r.litros)} L · ${r.responsable || ""}`}>
+                                    {_dateDeIso(r.fecha).toLocaleDateString("es-ES", { day: "numeric", month: "numeric" })}
+                                    {c ? <span style={{ color: "#166534" }}> +C</span> : null}
+                                  </td>
+                                );
+                              })}
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+
+                    <div style={{ fontWeight: 700, fontSize: 12.5, margin: "14px 0 6px" }}>Tramos disponibles (de un recuento al siguiente)</div>
+                    <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12.5 }}>
+                      <thead>
+                        <tr style={{ textAlign: "left", color: "#78716C", borderBottom: "1px solid #ECE4D6" }}>
+                          <th style={{ padding: "5px 6px" }}>Inicio</th>
+                          <th style={{ padding: "5px 6px" }}>Fin</th>
+                          <th style={{ padding: "5px 6px" }}>Tiendas con los dos recuentos</th>
+                          <th />
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {gestionPuntos.slice(0, -1).map((p, i) => {
+                          const q = gestionPuntos[i + 1];
+                          const ambas = gestionTiendasConDatos.filter((t) => p.porTienda[t] && q.porTienda[t]);
+                          const activo = p.id === gestionIA && q.id === gestionIB;
+                          return (
+                            <tr key={p.id} style={{ borderBottom: "1px solid #F3EEE4", background: activo ? "#FFF7E8" : "transparent" }}>
+                              <td style={{ padding: "5px 6px" }}>{_etiquetaPunto(p)}</td>
+                              <td style={{ padding: "5px 6px" }}>{_etiquetaPunto(q)}</td>
+                              <td style={{ padding: "5px 6px", color: ambas.length ? "#57534E" : "#B91C1C" }}>{ambas.length ? ambas.join(", ") : "ninguna"}</td>
+                              <td style={{ padding: "5px 6px", textAlign: "right" }}>
+                                <button
+                                  disabled={!ambas.length}
+                                  onClick={() => { setGestionA(p.id); setGestionB(q.id); setGestionMsg(""); }}
+                                  style={{ background: activo ? "#B45309" : "#FEF3E7", border: "1px solid #F5D9AE", color: activo ? "#fff" : "#92400E", borderRadius: 12, padding: "2px 10px", fontSize: 12, cursor: ambas.length ? "pointer" : "not-allowed", opacity: ambas.length ? 1 : 0.5 }}
+                                >
+                                  {activo ? "Seleccionado" : "Usar"}
+                                </button>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                    <div style={{ fontSize: 11.5, color: "#A8A29E", marginTop: 6 }}>
+                      Para tramos más largos (por ejemplo del primer recuento al último) usa los desplegables de "2 · Tramo".
+                    </div>
+                  </div>
+                </details>
+
                 {/* Tiendas */}
                 <div style={{ border: "1px solid #E5E0D5", borderRadius: 10, padding: 14, background: "#fff", marginBottom: 14 }}>
                   <div style={{ fontWeight: 700, fontSize: 13, marginBottom: 8 }}>1 · Tiendas</div>
@@ -2963,6 +3187,45 @@ function CosteTeoricoApp() {
                     Pasa el ratón sobre los litros para ver el desglose −13 / −20 / vitrina. El consumo real (inicial + compras + traspasos − final) se calcula en Coste Real.
                   </div>
                 </div>
+
+                {/* Venta neta del tramo según el dashboard */}
+                {gestionFilasOk.length > 0 && ventasDash.length > 0 && (
+                  <div style={{ border: "1px solid #E5E0D5", borderRadius: 10, padding: 14, background: "#fff", marginBottom: 14 }}>
+                    <div style={{ fontWeight: 700, fontSize: 13, marginBottom: 8 }}>Venta neta del tramo (dashboard)</div>
+                    <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12.5 }}>
+                      <thead>
+                        <tr style={{ textAlign: "left", color: "#78716C", borderBottom: "1px solid #ECE4D6" }}>
+                          <th style={{ padding: "5px 6px" }}>Tienda</th>
+                          <th style={{ padding: "5px 6px" }}>Periodo</th>
+                          <th style={{ padding: "5px 6px", textAlign: "right" }}>Venta neta</th>
+                          <th style={{ padding: "5px 6px", textAlign: "right" }}>Días con dato</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {gestionFilasOk.map((f) => {
+                          const per = gestionPeriodo(f);
+                          const vt = ventasTramoTienda(ventasDash, f.tienda, per.desde, per.hasta);
+                          return (
+                            <tr key={f.tienda} style={{ borderBottom: "1px solid #F3EEE4" }}>
+                              <td style={{ padding: "5px 6px", fontWeight: 600 }}>{f.tienda}</td>
+                              <td style={{ padding: "5px 6px" }}>{_fmtIsoEs(per.desde)} – {_fmtIsoEs(per.hasta)}</td>
+                              <td style={{ padding: "5px 6px", textAlign: "right" }}>{fmtEUR(vt.neta)}</td>
+                              <td style={{ padding: "5px 6px", textAlign: "right", color: vt.dias === vt.esperados ? "#166534" : "#B91C1C" }} title={vt.faltan.length ? `Faltan: ${vt.faltan.map(_fmtIsoEs).join(", ")}` : undefined}>{vt.dias}/{vt.esperados}</td>
+                            </tr>
+                          );
+                        })}
+                        <tr style={{ fontWeight: 700, background: "#FAF6EE" }}>
+                          <td style={{ padding: "5px 6px" }} colSpan={2}>Total</td>
+                          <td style={{ padding: "5px 6px", textAlign: "right" }}>{fmtEUR(gestionFilasOk.reduce((a, f) => { const p = gestionPeriodo(f); return a + ventasTramoTienda(ventasDash, f.tienda, p.desde, p.hasta).neta; }, 0))}</td>
+                          <td />
+                        </tr>
+                      </tbody>
+                    </table>
+                    <div style={{ fontSize: 11.5, color: "#A8A29E", marginTop: 8 }}>
+                      Al cargar el tramo en Coste Real, esta venta neta se pone como parámetro de "Real vs. Teórico — de golpe" y el consumo teórico se extrapola a ella a partir de la mezcla de productos de los Excel cargados.
+                    </div>
+                  </div>
+                )}
 
                 {/* Consumibles */}
                 {datosConsumibles.length > 0 && gestionFilasOk.length > 0 && (
@@ -4372,10 +4635,3 @@ function CosteTeoricoApp() {
     </div>
   );
 }
-
-      ReactDOM.createRoot(document.getElementById("root")).render(
-        React.createElement(React.StrictMode, null, React.createElement(CosteTeoricoApp))
-      );
-    </script>
-  </body>
-</html>
