@@ -492,7 +492,7 @@ const HEADER_WORDS = ["producto", "articulo", "artículo", "item", "nombretienda
 
 // Sube este número cada vez que se publique un cambio, para poder comprobar a simple
 // vista (pie de página) si el navegador está sirviendo la versión desplegada más reciente.
-const IL_COSTO_VERSION = "2025-09-20.16";
+const IL_COSTO_VERSION = "2025-09-20.17";
 
 // IDs de los Google Sheets de inventario semanal de congelados, uno por tienda. Cada uno
 // debe estar compartido como "Cualquier persona con el enlace puede ver" para que la lectura
@@ -3081,14 +3081,23 @@ function CosteTeoricoApp() {
               )}
             </div>
 
-            {datosRecuentos.length > 0 && (
-              <>
                 {/* Inventarios disponibles (desplegable) */}
-                <details style={{ border: "1px solid #E5E0D5", borderRadius: 10, padding: "10px 14px", background: "#fff", marginBottom: 14 }}>
+                <details open={datosRecuentos.length === 0} style={{ border: "1px solid #E5E0D5", borderRadius: 10, padding: "10px 14px", background: "#fff", marginBottom: 14 }}>
                   <summary style={{ fontWeight: 700, fontSize: 13, cursor: "pointer" }}>
                     Inventarios disponibles ({gestionPuntos.length} fechas de recuento · {datosConsumibles.length} inventarios de consumibles)
                   </summary>
                   <div style={{ marginTop: 12 }}>
+                    {gestionPuntos.length === 0 && (
+                      <div style={{ fontSize: 12.5, color: "#92400E", background: "#FEF3E7", border: "1px solid #F5D9AE", borderRadius: 8, padding: "9px 12px" }}>
+                        {datosError
+                          ? `No hay inventarios cargados: ${datosError}`
+                          : datosCarga
+                            ? 'La hoja se ha leído, pero no hay ningún recuento con Estado = OK en la pestaña "Recuentos".'
+                            : 'Aún no se ha cargado ningún inventario. Pega arriba el enlace de la hoja "Il Costo — Datos" y pulsa "Cargar datos".'}
+                      </div>
+                    )}
+                    {gestionPuntos.length > 0 && (
+                      <>
                     <div style={{ fontSize: 12, color: "#78716C", marginBottom: 6 }}>
                       Recuento de congelados de cada tienda en cada fecha. <b>+C</b> = hay también inventario de consumibles (±3 días).
                     </div>
@@ -3162,9 +3171,13 @@ function CosteTeoricoApp() {
                     <div style={{ fontSize: 11.5, color: "#A8A29E", marginTop: 6 }}>
                       Para tramos más largos (por ejemplo del primer recuento al último) usa los desplegables de "2 · Tramo".
                     </div>
+                      </>
+                    )}
                   </div>
                 </details>
 
+            {datosRecuentos.length > 0 && (
+              <>
                 {/* Tiendas */}
                 <div style={{ border: "1px solid #E5E0D5", borderRadius: 10, padding: 14, background: "#fff", marginBottom: 14 }}>
                   <div style={{ fontWeight: 700, fontSize: 13, marginBottom: 8 }}>1 · Tiendas</div>
