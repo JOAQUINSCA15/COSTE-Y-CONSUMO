@@ -492,7 +492,7 @@ const HEADER_WORDS = ["producto", "articulo", "artículo", "item", "nombretienda
 
 // Sube este número cada vez que se publique un cambio, para poder comprobar a simple
 // vista (pie de página) si el navegador está sirviendo la versión desplegada más reciente.
-const IL_COSTO_VERSION = "2025-09-20.15";
+const IL_COSTO_VERSION = "2025-09-20.16";
 
 // IDs de los Google Sheets de inventario semanal de congelados, uno por tienda. Cada uno
 // debe estar compartido como "Cualquier persona con el enlace puede ver" para que la lectura
@@ -1183,9 +1183,55 @@ function parseVentaDiariaGrid(grid) {
     const tienda = _tiendaCanonica(shop);
     const tk = get(row, c.tickets);
     // si una tienda y día aparecen repetidos en la hoja, vale la ÚLTIMA fila
-    mapa.set(`${tienda}|${fecha}`, { tienda, fecha, bruta, tickets: tk === "" || /^#/.test(tk) ? null : parseNumEs(tk) });
+    mapa.set(`${tienda}|${fecha}`, { tienda, fecha, bruta, tickets: tk === "" || /^#/.test(tk) ? null : parseNumEs(tk), origen: "dashboard" });
   }
   return Array.from(mapa.values()).sort((a, b) => a.fecha.localeCompare(b.fecha) || a.tienda.localeCompare(b.tienda));
+}
+
+// En la pestaña "Table1" (ventas por hora) a veces se introduce a mano el total de un día en una fila con
+// Horario = "Total manual" (solo 4 columnas: Shop, Date, "Total manual", importe BRUTO). Esos días no tienen
+// filas horarias y suelen faltar en "Venta Diaria": se usan para completar la serie.
+function parseVentasManualesGrid(grid) {
+  if (!grid || grid.length < 1) return [];
+  const cab = grid[0].map(_nzTraspaso);
+  const col = (n) => cab.findIndex((x) => x === n || x.startsWith(n));
+  const c = { shop: col("shop"), fecha: col("date"), hor: col("horario"), venta: col("ventas") };
+  if (c.shop < 0 || c.fecha < 0 || c.hor < 0 || c.venta < 0) {
+    throw new Error('la pestaña "Table1" no tiene las cabeceras esperadas (Shop, Date, Horario, Ventas)');
+  }
+  const get = (row, i) => (i >= 0 && row[i] !== undefined ? String(row[i]).trim() : "");
+  const out = [];
+  for (let r = 1; r < grid.length; r++) {
+    const row = grid[r];
+    if (!row || _nzTraspaso(get(row, c.hor)) !== "total manual") continue;
+    const fecha = _fechaIsoDeTexto(get(row, c.fecha));
+    const shop = get(row, c.shop);
+    const vTxt = get(row, c.venta).replace("€", "").trim();
+    if (!fecha || !shop || vTxt === "") continue;
+    const bruta = parseNumEs(vTxt);
+    if (!(bruta > 0)) continue;
+    out.push({ tienda: _tiendaCanonica(shop), fecha, bruta, tickets: null, origen: "manual" });
+  }
+  return out;
+}
+
+async function fetchVentasManualesGoogleSheet(docId) {
+  const { grid } = await fetchGoogleSheetFull(docId, "Table1", "A1:D80000");
+  return parseVentasManualesGrid(grid);
+}
+
+// Une la serie de "Venta Diaria" con los totales manuales: el manual solo se usa si ese día no está en Venta Diaria.
+function fusionarVentasDiarias(diarias, manuales) {
+  const mapa = new Map(diarias.map((v) => [`${v.tienda}|${v.fecha}`, v]));
+  const anadidos = [], difieren = [];
+  for (const m of manuales) {
+    const k = `${m.tienda}|${m.fecha}`;
+    const ex = mapa.get(k);
+    if (!ex) { mapa.set(k, m); anadidos.push(m); }
+    else if (Math.abs(ex.bruta - m.bruta) > 0.05) difieren.push({ tienda: m.tienda, fecha: m.fecha, dashboard: ex.bruta, manual: m.bruta });
+  }
+  const lista = Array.from(mapa.values()).sort((a, b) => a.fecha.localeCompare(b.fecha) || a.tienda.localeCompare(b.tienda));
+  return { lista, anadidos, difieren };
 }
 
 async function fetchVentaDiariaGoogleSheet(docId) {
@@ -1201,7 +1247,8 @@ function ventasTramoTienda(ventas, tienda, desde, hasta) {
   const faltan = [];
   for (let i = 0; i < esperados; i++) { const d = _sumaDiasIso(desde, i); if (!dias.has(d)) faltan.push(d); }
   const bruta = Array.from(dias.values()).reduce((a, v) => a + v.bruta, 0);
-  return { bruta, neta: bruta / IVA_VENTA_DIARIA, dias: dias.size, esperados, faltan };
+  const manuales = Array.from(dias.values()).filter((v) => v.origen === "manual").length;
+  return { bruta, neta: bruta / IVA_VENTA_DIARIA, dias: dias.size, esperados, faltan, manuales };
 }
 
 async function extractPdfText(file) {
@@ -1569,6 +1616,7 @@ function CosteTeoricoApp() {
   const [ventasDashCarga, setVentasDashCarga] = useState(null);
   const [ventasDashLoading, setVentasDashLoading] = useState(false);
   const [ventasDashError, setVentasDashError] = useState("");
+  const [ventasDashManual, setVentasDashManual] = useState(null); // { anadidos, difieren, total, aviso }
   const [ventasConsDesde, setVentasConsDesde] = useState(""); // "" = últimos 7 días disponibles
   const [ventasConsHasta, setVentasConsHasta] = useState("");
 
@@ -2500,9 +2548,14 @@ function CosteTeoricoApp() {
     setVentasDashError("");
     try {
       const v = await fetchVentaDiariaGoogleSheet(id);
-      setVentasDash(v);
+      let manuales = [], avisoManual = "";
+      try { manuales = await fetchVentasManualesGoogleSheet(id); }
+      catch (e) { avisoManual = `No se han podido leer los totales manuales de Table1: ${e.message}`; }
+      const fus = fusionarVentasDiarias(v, manuales);
+      setVentasDashManual({ anadidos: fus.anadidos.length, difieren: fus.difieren, total: manuales.length, aviso: avisoManual });
+      setVentasDash(fus.lista);
       setVentasDashCarga(new Date());
-      if (v.length === 0) setVentasDashError('La pestaña "Venta Diaria" no tiene ninguna fila válida.');
+      if (fus.lista.length === 0) setVentasDashError('La pestaña "Venta Diaria" no tiene ninguna fila válida.');
     } catch (e) {
       setVentasDashError(e.message);
     } finally {
@@ -2951,7 +3004,17 @@ function CosteTeoricoApp() {
               </div>
               {ventasDashError && <div style={{ marginTop: 8, fontSize: 12.5, color: "#B91C1C" }}>⚠ Ventas: {ventasDashError}</div>}
               {ventasDashCarga && !ventasDashError && (
-                <div style={{ marginTop: 8, fontSize: 12.5, color: "#57534E" }}>✓ Ventas diarias: {ventasDash.length} registros · último día {_fmtIsoEs(ventasDashUltima)}</div>
+                <div style={{ marginTop: 8, fontSize: 12.5, color: "#57534E" }}>
+                  ✓ Ventas diarias: {ventasDash.length} registros · último día {_fmtIsoEs(ventasDashUltima)}
+                  {ventasDashManual && ventasDashManual.anadidos > 0 && ` · ${ventasDashManual.anadidos} días completados con "Total manual" de Table1`}
+                </div>
+              )}
+              {ventasDashManual && ventasDashManual.aviso && <div style={{ marginTop: 6, fontSize: 12.5, color: "#92400E" }}>⚠ {ventasDashManual.aviso}</div>}
+              {ventasDashManual && ventasDashManual.difieren.length > 0 && (
+                <div style={{ marginTop: 6, fontSize: 12, color: "#92400E" }}>
+                  ⚠ {ventasDashManual.difieren.length} día(s) con "Total manual" distinto de Venta Diaria (se usa Venta Diaria):{" "}
+                  {ventasDashManual.difieren.map((d) => `${d.tienda} ${_fmtIsoEs(d.fecha)}: ${_n2(d.dashboard)} vs ${_n2(d.manual)}`).join(" · ")}
+                </div>
               )}
               {datosError && <div style={{ marginTop: 8, fontSize: 12.5, color: "#B91C1C" }}>⚠ {datosError}</div>}
               {datosAviso && <div style={{ marginTop: 8, fontSize: 12.5, color: "#92400E" }}>⚠ {datosAviso}</div>}
@@ -2999,7 +3062,7 @@ function CosteTeoricoApp() {
                             <td style={{ padding: "5px 6px", fontWeight: 600 }}>{f.tienda}</td>
                             <td style={{ padding: "5px 6px", textAlign: "right" }}>{fmtEUR(f.neta)}</td>
                             <td style={{ padding: "5px 6px", textAlign: "right", color: "#78716C" }}>{fmtEUR(f.bruta)}</td>
-                            <td style={{ padding: "5px 6px", textAlign: "right", color: f.dias === f.esperados ? "#166534" : "#B91C1C" }} title={f.faltan.length ? `Faltan: ${f.faltan.map(_fmtIsoEs).join(", ")}` : undefined}>{f.dias}/{f.esperados}</td>
+                            <td style={{ padding: "5px 6px", textAlign: "right", color: f.dias === f.esperados ? "#166534" : "#B91C1C" }} title={f.faltan.length ? `Faltan: ${f.faltan.map(_fmtIsoEs).join(", ")}` : undefined}>{f.dias}/{f.esperados}{f.manuales > 0 ? ` (${f.manuales} man.)` : ""}</td>
                           </tr>
                         ))}
                         <tr style={{ fontWeight: 700, background: "#FAF6EE" }}>
@@ -3012,7 +3075,7 @@ function CosteTeoricoApp() {
                     </table>
                   )}
                   <div style={{ fontSize: 11.5, color: "#A8A29E", marginTop: 8 }}>
-                    La hoja guarda la venta bruta; la neta se calcula dividiendo entre {IVA_VENTA_DIARIA.toFixed(2).replace(".", ",")} (todo va al 10 %). Si una tienda y día están repetidos en la hoja, se usa la última fila.
+                    La hoja guarda la venta bruta; la neta se calcula dividiendo entre {IVA_VENTA_DIARIA.toFixed(2).replace(".", ",")} (todo va al 10 %). Si una tienda y día están repetidos en la hoja, se usa la última fila. "man." = días tomados del "Total manual" de Table1.
                   </div>
                 </>
               )}
@@ -3247,7 +3310,7 @@ function CosteTeoricoApp() {
                               <td style={{ padding: "5px 6px", fontWeight: 600 }}>{f.tienda}</td>
                               <td style={{ padding: "5px 6px" }}>{_fmtIsoEs(per.desde)} – {_fmtIsoEs(per.hasta)}</td>
                               <td style={{ padding: "5px 6px", textAlign: "right" }}>{fmtEUR(vt.neta)}</td>
-                              <td style={{ padding: "5px 6px", textAlign: "right", color: vt.dias === vt.esperados ? "#166534" : "#B91C1C" }} title={vt.faltan.length ? `Faltan: ${vt.faltan.map(_fmtIsoEs).join(", ")}` : undefined}>{vt.dias}/{vt.esperados}</td>
+                              <td style={{ padding: "5px 6px", textAlign: "right", color: vt.dias === vt.esperados ? "#166534" : "#B91C1C" }} title={vt.faltan.length ? `Faltan: ${vt.faltan.map(_fmtIsoEs).join(", ")}` : undefined}>{vt.dias}/{vt.esperados}{vt.manuales > 0 ? ` (${vt.manuales} man.)` : ""}</td>
                             </tr>
                           );
                         })}
