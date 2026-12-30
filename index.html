@@ -492,7 +492,7 @@ const HEADER_WORDS = ["producto", "articulo", "artículo", "item", "nombretienda
 
 // Sube este número cada vez que se publique un cambio, para poder comprobar a simple
 // vista (pie de página) si el navegador está sirviendo la versión desplegada más reciente.
-const IL_COSTO_VERSION = "2025-09-20.22";
+const IL_COSTO_VERSION = "2025-09-20.23";
 
 // IDs de los Google Sheets de inventario semanal de congelados, uno por tienda. Cada uno
 // debe estar compartido como "Cualquier persona con el enlace puede ver" para que la lectura
@@ -1036,19 +1036,23 @@ function parseRecuentosGrid(grid) {
   const get = (row, i) => (i >= 0 && row[i] !== undefined ? String(row[i]).trim() : "");
   const num = (row, i) => (get(row, i) === "" ? 0 : parseNumEs(get(row, i)));
   const out = [];
+  const descartadas = [];
   for (let r = 1; r < grid.length; r++) {
     const row = grid[r];
     if (!row || row.every((x) => String(x || "").trim() === "")) continue;
-    if (get(row, c.est).toUpperCase() !== "OK") continue;
+    const estado = get(row, c.est);
     const fecha = _fechaIsoDeTexto(get(row, c.fecha));
-    const tienda = get(row, c.tienda);
-    if (!fecha || !tienda) continue;
+    const tienda = _tiendaCanonica(get(row, c.tienda));
+    if (estado.toUpperCase() !== "OK") { descartadas.push({ fila: r + 1, tienda: tienda || "(sin tienda)", fecha: fecha || get(row, c.fecha), motivo: `Estado = "${estado || "vacío"}"` }); continue; }
+    if (!fecha || !tienda) { descartadas.push({ fila: r + 1, tienda: tienda || "(sin tienda)", fecha: get(row, c.fecha), motivo: !fecha ? `fecha no válida ("${get(row, c.fecha) || "vacía"}")` : "tienda vacía" }); continue; }
     out.push({
       id: get(row, c.id), fecha, tienda, litros13: num(row, c.l13), litros20: num(row, c.l20), litrosVitrina: num(row, c.lv),
       litros: num(row, c.lt), macarons: num(row, c.mac), grandiosos: num(row, c.gra), gofres: num(row, c.gof), creps: num(row, c.cre),
       responsable: get(row, c.resp),
     });
   }
+  out.descartadas = descartadas;
+  out.filasLeidas = grid.length - 1;
   return out;
 }
 
@@ -2618,6 +2622,13 @@ function CosteTeoricoApp() {
       catch (e) { setDatosAviso(`Consumibles no cargados: ${e.message}`); }
       setDatosRecuentos(recs);
       setDatosConsumibles(cons);
+      const desc = recs.descartadas || [];
+      if (desc.length) {
+        const txt = `Recuentos: ${recs.length} usados de ${recs.filasLeidas} filas leídas. No se usan: ` + desc.slice(0, 8).map((d) => `fila ${d.fila} (${d.tienda}, ${d.fecha}) → ${d.motivo}`).join("; ");
+        setDatosAviso((a) => (a ? a + " · " : "") + txt);
+      } else if (recs.length) {
+        setDatosAviso((a) => (a ? a + " · " : "") + `Recuentos: ${recs.length} usados de ${recs.filasLeidas} filas leídas.`);
+      }
       setDatosCarga(new Date());
       setGestionA(null);
       setGestionB(null);
