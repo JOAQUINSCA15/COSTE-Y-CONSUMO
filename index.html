@@ -492,7 +492,7 @@ const HEADER_WORDS = ["producto", "articulo", "artículo", "item", "nombretienda
 
 // Sube este número cada vez que se publique un cambio, para poder comprobar a simple
 // vista (pie de página) si el navegador está sirviendo la versión desplegada más reciente.
-const IL_COSTO_VERSION = "2025-09-20.10";
+const IL_COSTO_VERSION = "2025-09-20.13";
 
 // IDs de los Google Sheets de inventario semanal de congelados, uno por tienda. Cada uno
 // debe estar compartido como "Cualquier persona con el enlace puede ver" para que la lectura
@@ -512,6 +512,15 @@ const SEMANAS_INVENTARIO = ["Semana 1 del mes", "Semana 2 del mes", "Semana 3 de
 const SEMANA_NOMBRES_ALTERNATIVOS = {
   "Semana 4 del mes": ["Semana 4 del mes (el 1 del mes siguiente)"],
 };
+
+// Traspasos de mercancía entre tiendas: llegan por Telegram → Zapier → Google Sheet, donde un
+// Apps Script (Traspasos_AppsScript.gs) los convierte en filas estructuradas (pestaña "Traspasos").
+// Pega aquí el ID del documento (la parte del enlace entre "/d/" y "/edit"). Debe estar
+// compartido como "Cualquier persona con el enlace puede ver".
+const GOOGLE_SHEET_TRASPASOS = "";
+const TAB_TRASPASOS = "Traspasos";
+// Materia (columna "Materia" de la hoja) → clave que usa la app en el cálculo del consumo real.
+const MATERIA_TRASPASO_KEY = { litros: "litros", macarons: "macarons", macarons_grandiosos: "macaronsGrandiosos", gofres: "gofres", creps: "creps" };
 
 const TIENDAS = ["Todas las tiendas (sistema)", "Alcázar", "Catedral", "Patio de los Naranjos", "Plaza Nueva", "Sevilla Avenida"];
 const MESES = [
@@ -706,7 +715,7 @@ function parseNumEs(v) {
   return isNaN(n) ? 0 : n;
 }
 
-async function fetchGoogleSheetFull(docId, sheetName) {
+async function fetchGoogleSheetFull(docId, sheetName, rango = "A1:Z300") {
   // Se pide un rango explícito y generoso (A1:Z300) en vez de dejar que Google decida el
   // rango automáticamente: un rango explícito fuerza a incluir las filas ocultas (lo
   // confirmamos comparando ambos métodos), mientras que sin rango, Google las omite del
@@ -714,7 +723,7 @@ async function fetchGoogleSheetFull(docId, sheetName) {
   // Se añade "&_=<marca de tiempo>" y "cache: no-store" para evitar que el navegador (o
   // algún proxy intermedio) sirva una respuesta guardada en caché en vez de pedir la
   // versión más reciente de la hoja cada vez que se carga.
-  const url = `https://docs.google.com/spreadsheets/d/${docId}/gviz/tq?tqx=out:csv&sheet=${encodeURIComponent(sheetName)}&range=A1:Z300&_=${Date.now()}`;
+  const url = `https://docs.google.com/spreadsheets/d/${docId}/gviz/tq?tqx=out:csv&sheet=${encodeURIComponent(sheetName)}&range=${rango}&_=${Date.now()}`;
   let resp;
   try {
     resp = await fetch(url, { cache: "no-store" });
@@ -911,6 +920,231 @@ async function fetchInventarioSemanalGoogleSheet(tienda, semana) {
     }
   }
   throw new Error(`no se ha encontrado ninguna pestaña válida para "${semana}" — diagnóstico: ${intentos.join(" · ")}`);
+}
+
+const _nzTraspaso = (s) => String(s == null ? "" : s).toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim();
+const _isoLocal = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+
+// Lee la pestaña "Traspasos" (una fila por producto traspasado) y devuelve una lista de objetos.
+async function fetchTraspasosGoogleSheet() {
+  if (!GOOGLE_SHEET_TRASPASOS) {
+    throw new Error("falta configurar GOOGLE_SHEET_TRASPASOS (ID del documento de traspasos) en el código de la app");
+  }
+  const { grid } = await fetchGoogleSheetFull(GOOGLE_SHEET_TRASPASOS, TAB_TRASPASOS, "A1:O5000");
+  if (!grid || grid.length < 1) return [];
+  const cab = grid[0].map(_nzTraspaso);
+  const col = (nombre) => cab.indexOf(nombre);
+  const c = {
+    id: col("id traspaso"), fecha: col("fecha"), origen: col("tienda entrega"), destino: col("tienda recibe"),
+    seccion: col("seccion"), producto: col("producto"), cantidad: col("cantidad"), unidad: col("unidad"),
+    materia: col("materia"), cantidadApp: col("cantidad app"), respEntrega: col("resp. entrega"),
+    respRecibe: col("resp. recibe"), estado: col("estado"), nota: col("nota"),
+  };
+  if (c.fecha < 0 || c.origen < 0 || c.destino < 0 || c.estado < 0) {
+    throw new Error('la pestaña "Traspasos" no tiene las cabeceras esperadas (Fecha, Tienda entrega, Tienda recibe, Estado…)');
+  }
+  const get = (row, i) => (i >= 0 && row[i] !== undefined ? String(row[i]).trim() : "");
+  const out = [];
+  for (let r = 1; r < grid.length; r++) {
+    const row = grid[r];
+    if (!row || row.every((x) => String(x || "").trim() === "")) continue;
+    const fTxt = get(row, c.fecha);
+    let fecha = null;
+    const mIso = fTxt.match(/^(\d{4})-(\d{2})-(\d{2})/);
+    if (mIso) fecha = new Date(+mIso[1], +mIso[2] - 1, +mIso[3]);
+    else fecha = parseFechaEs(fTxt);
+    const caTxt = get(row, c.cantidadApp);
+    out.push({
+      id: get(row, c.id), fecha, origen: get(row, c.origen), destino: get(row, c.destino),
+      seccion: get(row, c.seccion), producto: get(row, c.producto), cantidad: get(row, c.cantidad),
+      unidad: get(row, c.unidad), materia: get(row, c.materia),
+      cantidadApp: caTxt === "" ? null : parseNumEs(caTxt),
+      respEntrega: get(row, c.respEntrega), respRecibe: get(row, c.respRecibe),
+      estado: get(row, c.estado), nota: get(row, c.nota),
+    });
+  }
+  return out;
+}
+
+// Efecto neto de los traspasos sobre el conjunto de tiendas "ambito" entre desde y hasta.
+// Un traspaso entre dos tiendas del ámbito se anula; solo cuentan los que entran o salen del ámbito.
+function calcularNetoTraspasos(traspasos, ambito, desde, hasta) {
+  const neto = { litros: 0, macarons: 0, macaronsGrandiosos: 0, gofres: 0, creps: 0 };
+  const lineas = [];
+  let descartadas = 0, otros = 0, usadas = 0;
+  for (const t of traspasos) {
+    const ok = String(t.estado).trim().toUpperCase() === "OK";
+    if (!ok) { descartadas++; continue; }
+    if (t.fecha && ((desde && t.fecha < desde) || (hasta && t.fecha > hasta))) continue;
+    const entra = ambito.includes(t.destino), sale = ambito.includes(t.origen);
+    const key = MATERIA_TRASPASO_KEY[t.materia];
+    let efecto = null;
+    if (entra && sale) efecto = "interno";
+    else if (!entra && !sale) efecto = "fuera";
+    else if (!key || t.cantidadApp === null) { efecto = "sin materia"; if (!key) otros++; }
+    else {
+      const signo = entra ? 1 : -1;
+      neto[key] += signo * t.cantidadApp;
+      efecto = signo * t.cantidadApp;
+      usadas++;
+    }
+    lineas.push({ ...t, efecto });
+  }
+  return { neto, lineas, descartadas, otros, usadas };
+}
+
+// ---------------------------------------------------------------------------
+// GESTIÓN: recuentos (congelados) e inventarios de consumibles guardados en la hoja "Il Costo — Datos"
+// (rellenados por los managers con el formulario y la página de consumibles). Permite elegir tiendas y
+// un tramo "desde recuento X hasta recuento Y" y cargarlo en Coste Real.
+// ---------------------------------------------------------------------------
+const GOOGLE_SHEET_DATOS = ""; // opcional: ID del documento "Il Costo — Datos" (también se puede pegar en la app)
+const TAB_RECUENTOS = "Recuentos";
+const TAB_CONSUMIBLES = "Consumibles";
+
+const _idDeHoja = (txt) => {
+  const s = String(txt || "").trim();
+  const m = s.match(/\/d\/([a-zA-Z0-9_-]{20,})/);
+  return m ? m[1] : s;
+};
+const _fechaIsoDeTexto = (t) => {
+  const s = String(t == null ? "" : t).trim();
+  const m = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (m) return `${m[1]}-${m[2]}-${m[3]}`;
+  const d = parseFechaEs(s);
+  return d ? _isoLocal(d) : "";
+};
+const _dateDeIso = (iso) => { const [y, m, d] = String(iso).split("-").map(Number); return new Date(y, m - 1, d); };
+const _sumaDiasIso = (iso, n) => { const d = _dateDeIso(iso); d.setDate(d.getDate() + n); return _isoLocal(d); };
+const _difDiasIso = (a, b) => Math.round((_dateDeIso(a).getTime() - _dateDeIso(b).getTime()) / 86400000);
+const _fmtIsoEs = (iso) => (iso ? _dateDeIso(iso).toLocaleDateString("es-ES") : "—");
+const _n2 = (v) => (v === null || v === undefined || isNaN(v) ? "—" : Number(v).toLocaleString("es-ES", { maximumFractionDigits: 2 }));
+const _normTienda = (t) => _nzTraspaso(String(t || "").replace(/^amorino\s+/i, ""));
+
+function parseRecuentosGrid(grid) {
+  if (!grid || grid.length < 1) return [];
+  const cab = grid[0].map(_nzTraspaso);
+  const col = (n) => cab.indexOf(n);
+  const c = {
+    id: col("id respuesta"), fecha: col("fecha recuento"), tienda: col("tienda"), l13: col("litros -13"), l20: col("litros -20"),
+    lv: col("litros vitrina"), lt: col("litros total"), mac: col("macarons"), gra: col("mac. grandiosos"), gof: col("gofres"),
+    cre: col("creps"), resp: col("responsable"), est: col("estado"),
+  };
+  if (c.fecha < 0 || c.tienda < 0 || c.lt < 0 || c.est < 0) {
+    throw new Error('la pestaña "Recuentos" no tiene las cabeceras esperadas (Fecha recuento, Tienda, Litros total, Estado…)');
+  }
+  const get = (row, i) => (i >= 0 && row[i] !== undefined ? String(row[i]).trim() : "");
+  const num = (row, i) => (get(row, i) === "" ? 0 : parseNumEs(get(row, i)));
+  const out = [];
+  for (let r = 1; r < grid.length; r++) {
+    const row = grid[r];
+    if (!row || row.every((x) => String(x || "").trim() === "")) continue;
+    if (get(row, c.est).toUpperCase() !== "OK") continue;
+    const fecha = _fechaIsoDeTexto(get(row, c.fecha));
+    const tienda = get(row, c.tienda);
+    if (!fecha || !tienda) continue;
+    out.push({
+      id: get(row, c.id), fecha, tienda, litros13: num(row, c.l13), litros20: num(row, c.l20), litrosVitrina: num(row, c.lv),
+      litros: num(row, c.lt), macarons: num(row, c.mac), grandiosos: num(row, c.gra), gofres: num(row, c.gof), creps: num(row, c.cre),
+      responsable: get(row, c.resp),
+    });
+  }
+  return out;
+}
+
+function parseConsumiblesGrid(grid) {
+  if (!grid || grid.length < 1) return [];
+  const cab = grid[0].map(_nzTraspaso);
+  const col = (n) => cab.findIndex((x) => x === n || x.startsWith(n));
+  const c = { fecha: col("fecha inventario"), tienda: col("tienda"), cat: col("categoria"), valor: col("valor"), contado: col("contado"), estado: col("estado") };
+  if (c.fecha < 0 || c.tienda < 0 || c.valor < 0 || c.estado < 0) {
+    throw new Error('la pestaña "Consumibles" no tiene las cabeceras esperadas (Fecha inventario, Tienda, Valor, Estado…)');
+  }
+  const get = (row, i) => (i >= 0 && row[i] !== undefined ? String(row[i]).trim() : "");
+  const mapa = new Map();
+  for (let r = 1; r < grid.length; r++) {
+    const row = grid[r];
+    if (!row || row.every((x) => String(x || "").trim() === "")) continue;
+    if (get(row, c.estado).toUpperCase() !== "OK") continue;
+    const fecha = _fechaIsoDeTexto(get(row, c.fecha));
+    const tienda = get(row, c.tienda);
+    if (!fecha || !tienda) continue;
+    const k = `${tienda}|${fecha}`;
+    if (!mapa.has(k)) mapa.set(k, { tienda, fecha, valor: 0, contados: 0, productos: 0, porCategoria: {} });
+    const a = mapa.get(k);
+    const v = get(row, c.valor) === "" ? 0 : parseNumEs(get(row, c.valor));
+    a.valor += v;
+    a.productos += 1;
+    if (get(row, c.contado).toUpperCase() === "SI") a.contados += 1;
+    const cat = get(row, c.cat) || "Otros";
+    a.porCategoria[cat] = (a.porCategoria[cat] || 0) + v;
+  }
+  return Array.from(mapa.values()).map((a) => ({ ...a, valor: Math.round(a.valor * 100) / 100 })).sort((x, y) => x.fecha.localeCompare(y.fecha));
+}
+
+async function fetchRecuentosGoogleSheet(docId) {
+  const { grid } = await fetchGoogleSheetFull(docId, TAB_RECUENTOS, "A1:P5000");
+  return parseRecuentosGrid(grid);
+}
+async function fetchConsumiblesGoogleSheet(docId) {
+  const { grid } = await fetchGoogleSheetFull(docId, TAB_CONSUMIBLES, "A1:Q60000");
+  return parseConsumiblesGrid(grid);
+}
+
+// Agrupa los recuentos de todas las tiendas en "puntos" (recuentos hechos en fechas próximas, tol días).
+function agruparPuntosRecuento(recs, tol = 3) {
+  const orden = [...recs].sort((a, b) => a.fecha.localeCompare(b.fecha));
+  const puntos = [];
+  for (const r of orden) {
+    let p = puntos[puntos.length - 1];
+    if (!p || _difDiasIso(r.fecha, p.desde) > tol) { p = { desde: r.fecha, hasta: r.fecha, porTienda: {} }; puntos.push(p); }
+    p.hasta = r.fecha;
+    p.porTienda[r.tienda] = r; // si una tienda cuenta dos veces en el mismo punto, vale el último
+  }
+  puntos.forEach((p, i) => { p.id = i; });
+  return puntos;
+}
+const _etiquetaPunto = (p) => (p.desde === p.hasta ? _fmtIsoEs(p.desde) : `${_dateDeIso(p.desde).toLocaleDateString("es-ES", { day: "2-digit", month: "2-digit" })} – ${_fmtIsoEs(p.hasta)}`);
+
+function calcularTramoGestion(puntos, tiendas, ia, ib) {
+  const pa = puntos[ia], pb = puntos[ib];
+  return tiendas.map((t) => {
+    const a = (pa && pa.porTienda[t]) || null, b = (pb && pb.porTienda[t]) || null;
+    return { tienda: t, inicial: a, final: b, ok: !!(a && b && a.fecha < b.fecha) };
+  });
+}
+
+function _ficheroInventarioDeRecuento(r) {
+  return {
+    fileName: `${r.tienda} — Recuento ${r.fecha} (Il Costo Datos)`,
+    sheets: [{ sheetName: "Recuento", parsed: {
+      fecha: _dateDeIso(r.fecha), totalLitros: r.litros, macarons: r.macarons, gofres: r.gofres, creps: r.creps,
+      macaronsGrandiosos: r.grandiosos, valido: true,
+    } }],
+  };
+}
+
+function consumiblesCercano(cons, tienda, fechaIso, tol = 3) {
+  let mejor = null, dm = Infinity;
+  for (const x of cons) {
+    if (x.tienda !== tienda) continue;
+    const d = Math.abs(_difDiasIso(x.fecha, fechaIso));
+    if (d <= tol && d < dm) { mejor = x; dm = d; }
+  }
+  return mejor;
+}
+
+// ¿Cubren los archivos de ventas guardados el periodo [d0, d1] de una tienda? Devuelve días cubiertos y totales.
+function coberturaVentasTienda(biblioteca, tienda, d0, d1) {
+  const total = _difDiasIso(d1, d0) + 1;
+  if (total <= 0) return { total: 0, cubiertos: 0, archivos: [] };
+  const aptos = biblioteca.filter((f) => (f.tiendas || []).some((t) => _normTienda(t) === _normTienda(tienda)) && f.desde && f.hasta && f.hasta >= d0 && f.desde <= d1);
+  let cubiertos = 0;
+  for (let i = 0; i < total; i++) {
+    const dia = _sumaDiasIso(d0, i);
+    if (aptos.some((f) => f.desde <= dia && dia <= f.hasta)) cubiertos++;
+  }
+  return { total, cubiertos, archivos: aptos };
 }
 
 async function extractPdfText(file) {
@@ -1254,6 +1488,25 @@ function CosteTeoricoApp() {
   const [fileName, setFileName] = useState("");
   const [fileError, setFileError] = useState("");
   const [ventasFuentes, setVentasFuentes] = useState([]);
+  // Biblioteca de archivos de ventas con su periodo (desde–hasta) indicado a mano
+  const [ventasBiblioteca, setVentasBiblioteca] = useState([]); // [{id, fileName, desde, hasta, tiendas, rows}]
+  const [ventasPendientes, setVentasPendientes] = useState([]); // archivos leídos pero aún sin fechas confirmadas
+  const [ventasSel, setVentasSel] = useState({});               // id -> true si se usa en el análisis
+  const [ventasMsg, setVentasMsg] = useState("");
+
+  // --- Gestión: recuentos y consumibles desde la hoja "Il Costo — Datos" ---
+  const [datosSheetId, setDatosSheetId] = useState(GOOGLE_SHEET_DATOS);
+  const [datosRecuentos, setDatosRecuentos] = useState([]);
+  const [datosConsumibles, setDatosConsumibles] = useState([]);
+  const [datosAviso, setDatosAviso] = useState("");
+  const [datosCarga, setDatosCarga] = useState(null);
+  const [datosLoading, setDatosLoading] = useState(false);
+  const [datosError, setDatosError] = useState("");
+  const [gestionTiendas, setGestionTiendas] = useState(null); // null = todas las que tienen recuentos
+  const [gestionA, setGestionA] = useState(null);
+  const [gestionB, setGestionB] = useState(null);
+  const [gestionCierre, setGestionCierre] = useState(true); // true: el recuento se hace al cierre del día
+  const [gestionMsg, setGestionMsg] = useState("");
 
   // --- Coste Real ---
   const [activeTab, setActiveTab] = useState("teorico"); // "teorico" | "real"
@@ -1286,6 +1539,15 @@ function CosteTeoricoApp() {
   const [soloTotalesProductos, setSoloTotalesProductos] = useState(false);
   const [showResultadosPrincipales, setShowResultadosPrincipales] = useState(true);
   const [ventaNetaManual, setVentaNetaManual] = useState(""); // "" = usar la venta neta de los archivos
+  const [traspasos, setTraspasos] = useState([]);
+  const [traspasosUltimaCarga, setTraspasosUltimaCarga] = useState(null);
+  const [traspasosLoading, setTraspasosLoading] = useState(false);
+  const [traspasosError, setTraspasosError] = useState("");
+  const [traspasosAplicar, setTraspasosAplicar] = useState(true);
+  const [traspasosAmbitoManual, setTraspasosAmbitoManual] = useState(null); // null = automático
+  const [traspasosDesde, setTraspasosDesde] = useState(""); // "" = fecha del inventario inicial
+  const [traspasosHasta, setTraspasosHasta] = useState(""); // "" = fecha del inventario final
+  const [showTraspasos, setShowTraspasos] = useState(true);
   const [showLitrosHeladoSection, setShowLitrosHeladoSection] = useState(true);
   const [panelesAbiertos, setPanelesAbiertos] = useState({}); // { [producto]: { tienda: bool, escandallo: bool } }
   const togglePanel = (producto, panel) => {
@@ -1393,6 +1655,14 @@ function CosteTeoricoApp() {
         const c = await storage.get("il_costo_compras", false);
         if (c && c.value) setCompras(JSON.parse(c.value));
       } catch (e) {}
+      try {
+        const vb = await storage.get("il_costo_ventas_biblioteca", false);
+        if (vb && vb.value) setVentasBiblioteca(JSON.parse(vb.value));
+      } catch (e) {}
+      try {
+        const ds = await storage.get("il_costo_datos_sheet_id", false);
+        if (ds && ds.value) setDatosSheetId(ds.value);
+      } catch (e) {}
       setLoaded(true);
     })();
   }, []);
@@ -1401,6 +1671,18 @@ function CosteTeoricoApp() {
     if (!loaded) return;
     storage.set("il_costo_compras", JSON.stringify(compras), false).catch(() => {});
   }, [compras, loaded]);
+
+  useEffect(() => {
+    if (!loaded) return;
+    storage.set("il_costo_ventas_biblioteca", JSON.stringify(ventasBiblioteca), false).catch(() => {
+      setVentasMsg("⚠ No se ha podido guardar la biblioteca (¿almacenamiento del navegador lleno?). Descarga o elimina archivos antiguos.");
+    });
+  }, [ventasBiblioteca, loaded]);
+
+  useEffect(() => {
+    if (!loaded) return;
+    storage.set("il_costo_datos_sheet_id", datosSheetId, false).catch(() => {});
+  }, [datosSheetId, loaded]);
 
   // Guardar automáticamente inventarios (manual + archivos) y facturas confirmadas cuando cambian.
   // Se salta el primer render (antes de que termine de cargar lo persistido) para no sobrescribir con vacío.
@@ -1758,6 +2040,29 @@ function CosteTeoricoApp() {
     [invFinalFiles, invFinalManual]
   );
 
+  // Traspasos entre tiendas: tiendas cuyo inventario se ha cargado (por el nombre de los inventarios de Google Sheets)
+  const tiendasInventario = useMemo(() => {
+    const s = new Set();
+    [...invInicialFiles, ...invFinalFiles].forEach((f) => {
+      const t = TIENDAS.slice(1).find((x) => String(f.fileName).startsWith(x + " —"));
+      if (t) s.add(t);
+    });
+    return TIENDAS.slice(1).filter((t) => s.has(t));
+  }, [invInicialFiles, invFinalFiles]);
+  const traspasosAmbito = traspasosAmbitoManual || (tiendasInventario.length ? tiendasInventario : TIENDAS.slice(1));
+  const traspasosDesdeEf = traspasosDesde
+    ? new Date(traspasosDesde + "T00:00:00")
+    : invInicial && invInicial.fechaMin ? new Date(invInicial.fechaMin.getFullYear(), invInicial.fechaMin.getMonth(), invInicial.fechaMin.getDate()) : null;
+  const traspasosHastaEf = traspasosHasta
+    ? new Date(traspasosHasta + "T23:59:59")
+    : invFinal && invFinal.fechaMax ? new Date(invFinal.fechaMax.getFullYear(), invFinal.fechaMax.getMonth(), invFinal.fechaMax.getDate(), 23, 59, 59) : null;
+  const traspasosCalc = useMemo(
+    () => calcularNetoTraspasos(traspasos, traspasosAmbito, traspasosDesdeEf, traspasosHastaEf),
+    [traspasos, traspasosAmbito, traspasosDesdeEf ? traspasosDesdeEf.getTime() : 0, traspasosHastaEf ? traspasosHastaEf.getTime() : 0]
+  );
+  const traspasosNeto = traspasosAplicar ? traspasosCalc.neto : null;
+  const traspasosHayEfecto = traspasosNeto && Object.values(traspasosNeto).some((v) => Math.abs(v) > 0.0001);
+
   // Venta neta (sin IVA) usada como denominador de los ratios: por defecto la de los archivos, editable
   const ventaNetaArchivos = results ? results.totalVentaNeta : 0;
   const ventaNetaEditada = ventaNetaManual !== "" && parseNumEs(ventaNetaManual) > 0;
@@ -1767,12 +2072,14 @@ function CosteTeoricoApp() {
     if (!results || !invInicial || !invFinal) return null;
     // Si se edita la venta neta global, el consumo teórico y la venta de cada familia se escalan en la misma proporción
     const factorVenta = results.totalVentaNeta > 0 ? ventaNetaUsada / results.totalVentaNeta : 1;
+    // Traspasos netos (entradas − salidas) de las tiendas incluidas: suman al stock disponible
+    const tn = traspasosNeto || { litros: 0, macarons: 0, macaronsGrandiosos: 0, gofres: 0, creps: 0 };
 
-    const consumoRealLitros = invInicial.totalLitros + Number(compras.litrosHelado || 0) - invFinal.totalLitros;
-    const consumoRealMacarons = invInicial.macarons + Number(compras.macarons || 0) - invFinal.macarons;
-    const consumoRealMacaronsGrandiosos = invInicial.macaronsGrandiosos + Number(compras.macaronsGrandiosos || 0) - invFinal.macaronsGrandiosos;
-    const consumoRealGofres = invInicial.gofres + Number(compras.gofres || 0) - invFinal.gofres;
-    const consumoRealCreps = invInicial.creps + Number(compras.creps || 0) - invFinal.creps;
+    const consumoRealLitros = invInicial.totalLitros + Number(compras.litrosHelado || 0) + tn.litros - invFinal.totalLitros;
+    const consumoRealMacarons = invInicial.macarons + Number(compras.macarons || 0) + tn.macarons - invFinal.macarons;
+    const consumoRealMacaronsGrandiosos = invInicial.macaronsGrandiosos + Number(compras.macaronsGrandiosos || 0) + tn.macaronsGrandiosos - invFinal.macaronsGrandiosos;
+    const consumoRealGofres = invInicial.gofres + Number(compras.gofres || 0) + tn.gofres - invFinal.gofres;
+    const consumoRealCreps = invInicial.creps + Number(compras.creps || 0) + tn.creps - invFinal.creps;
 
     function compara(real, teoricoBase, precioUnitario, ventaFamiliaBase) {
       // Extrapolación: si la venta neta editada difiere de la de los archivos, el consumo teórico
@@ -1800,7 +2107,7 @@ function CosteTeoricoApp() {
       gofres: compara(consumoRealGofres, results.consumoTeoricoGofres.total, PRECIO_UNITARIO.gofres, results.ventaFamiliaGofres),
       creps: compara(consumoRealCreps, results.consumoTeoricoCreps.total, PRECIO_UNITARIO.creps, results.ventaFamiliaCreps),
     };
-  }, [results, invInicial, invFinal, compras, ventaNetaUsada]);
+  }, [results, invInicial, invFinal, compras, ventaNetaUsada, traspasosNeto]);
 
   const handleCalcular = () => {
     if (!selectedTienda) {
@@ -1922,6 +2229,191 @@ function CosteTeoricoApp() {
       setGsheetError((s) => ({ ...s, [cual]: `No se ha podido cargar ${tienda} / ${semana}: ${err.message}` }));
     }
     setGsheetLoading((s) => ({ ...s, [cual]: false }));
+  };
+
+  const handleCargarTraspasos = async () => {
+    setTraspasosLoading(true);
+    setTraspasosError("");
+    try {
+      const t = await fetchTraspasosGoogleSheet();
+      setTraspasos(t);
+      setTraspasosUltimaCarga(new Date());
+    } catch (err) {
+      setTraspasosError(`No se han podido cargar los traspasos: ${err.message}`);
+    }
+    setTraspasosLoading(false);
+  };
+
+  // ---------- Biblioteca de ventas por periodo ----------
+  const _isoALocal = (iso) => (iso ? new Date(iso + "T00:00:00") : null);
+  const _fmtFechaIso = (iso) => (iso ? _isoALocal(iso).toLocaleDateString("es-ES") : "—");
+  const _netaDeRows = (rows) => rows.reduce((a, r) => a + (r.base !== null && r.base !== undefined ? r.base : 0), 0);
+  const _brutaDeRows = (rows) => rows.reduce((a, r) => a + (r.importe || 0), 0);
+
+  const handleVentasArchivos = async (e) => {
+    const files = Array.from(e.target.files || []);
+    if (!files.length) return;
+    setVentasMsg("");
+    const nuevos = [];
+    const errores = [];
+    for (const file of files) {
+      try {
+        const buf = await file.arrayBuffer();
+        const wb = XLSX.read(buf, { type: "array" });
+        const sheet = wb.Sheets[wb.SheetNames[0]];
+        const aoa = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: null });
+        const { rows } = parseWorkbookRows(aoa);
+        if (!rows.length) { errores.push(`${file.name}: no se han encontrado filas válidas`); continue; }
+        const tiendas = [...new Set(rows.map((r) => (r.tienda || "").toString().replace(/^Amorino\s+/i, "").trim()).filter(Boolean))];
+        nuevos.push({
+          tmpId: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          fileName: file.name, rows, tiendas, desde: "", hasta: "",
+        });
+      } catch (err) {
+        errores.push(`${file.name}: ${err.message}`);
+      }
+    }
+    if (nuevos.length) setVentasPendientes((p) => [...p, ...nuevos]);
+    if (errores.length) setVentasMsg(errores.join(" · "));
+    e.target.value = "";
+  };
+
+  const handleGuardarPendiente = (tmpId) => {
+    const p = ventasPendientes.find((x) => x.tmpId === tmpId);
+    if (!p) return;
+    if (!p.desde || !p.hasta) { setVentasMsg("Indica las fechas desde y hasta de cada archivo antes de guardarlo."); return; }
+    if (p.desde > p.hasta) { setVentasMsg(`${p.fileName}: la fecha "desde" es posterior a "hasta".`); return; }
+    setVentasMsg("");
+    const id = `v_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    setVentasBiblioteca((b) => [...b, { id, fileName: p.fileName, desde: p.desde, hasta: p.hasta, tiendas: p.tiendas, rows: p.rows, subidoEn: new Date().toISOString() }]);
+    setVentasPendientes((arr) => arr.filter((x) => x.tmpId !== tmpId));
+    setVentasSel((s) => ({ ...s, [id]: true }));
+  };
+
+  const handleEliminarVenta = (id) => {
+    setVentasBiblioteca((b) => b.filter((x) => x.id !== id));
+    setVentasSel((s) => { const n = { ...s }; delete n[id]; return n; });
+  };
+
+  const ventasSeleccionadas = ventasBiblioteca.filter((x) => ventasSel[x.id]);
+  const ventasSolapes = (() => {
+    const out = [];
+    for (let i = 0; i < ventasSeleccionadas.length; i++) {
+      for (let j = i + 1; j < ventasSeleccionadas.length; j++) {
+        const a = ventasSeleccionadas[i], b = ventasSeleccionadas[j];
+        const comparten = a.tiendas.some((t) => b.tiendas.includes(t));
+        if (comparten && a.desde <= b.hasta && b.desde <= a.hasta) out.push(`${a.fileName} y ${b.fileName}`);
+      }
+    }
+    return out;
+  })();
+
+  const handleCargarVentasEnAnalisis = () => {
+    if (!ventasSeleccionadas.length) return;
+    const rows = ventasSeleccionadas.flatMap((x) => x.rows);
+    setParsedRows(rows);
+    setVentasFuentes(ventasSeleccionadas.map((x) => ({
+      label: `${x.fileName} · ${_fmtFechaIso(x.desde)} – ${_fmtFechaIso(x.hasta)} (${x.rows.length} líneas)`, n: x.rows.length,
+    })));
+    setSkippedCount(0);
+    setSkippedLinesList([]);
+    const tiendasSel = [...new Set(ventasSeleccionadas.flatMap((x) => x.tiendas))];
+    if (!selectedTienda) setSelectedTienda(tiendasSel.length === 1 ? tiendasSel[0] : "Todas las tiendas (sistema)");
+    setActiveTab("teorico");
+  };
+
+  // ---- Gestión: datos, selección de tramo y carga en Coste Real ----
+  const handleCargarDatos = async () => {
+    const id = _idDeHoja(datosSheetId);
+    if (!id) { setDatosError('Pega el enlace o el ID de la hoja "Il Costo — Datos".'); return; }
+    setDatosLoading(true);
+    setDatosError("");
+    setDatosAviso("");
+    setGestionMsg("");
+    try {
+      const recs = await fetchRecuentosGoogleSheet(id);
+      let cons = [];
+      try { cons = await fetchConsumiblesGoogleSheet(id); }
+      catch (e) { setDatosAviso(`Consumibles no cargados: ${e.message}`); }
+      setDatosRecuentos(recs);
+      setDatosConsumibles(cons);
+      setDatosCarga(new Date());
+      setGestionA(null);
+      setGestionB(null);
+      if (recs.length === 0) setDatosError('La pestaña "Recuentos" está vacía (o no tiene ningún recuento con Estado = OK).');
+    } catch (e) {
+      setDatosError(e.message);
+    } finally {
+      setDatosLoading(false);
+    }
+  };
+
+  const gestionTiendasConDatos = useMemo(
+    () => TIENDAS.slice(1).filter((t) => datosRecuentos.some((r) => r.tienda === t)),
+    [datosRecuentos]
+  );
+  const gestionTiendasEf = (gestionTiendas || gestionTiendasConDatos).filter((t) => gestionTiendasConDatos.includes(t));
+  const gestionPuntos = useMemo(() => agruparPuntosRecuento(datosRecuentos), [datosRecuentos]);
+  // puntos en los que TODAS las tiendas seleccionadas tienen recuento (sirven para los atajos)
+  const gestionPuntosOk = gestionPuntos.filter((p) => gestionTiendasEf.length > 0 && gestionTiendasEf.every((t) => p.porTienda[t]));
+  const gestionIdxEf = (v, def) => (v !== null && v !== undefined && gestionPuntos[v] ? v : def);
+  const gestionIA = gestionIdxEf(gestionA, gestionPuntosOk.length >= 2 ? gestionPuntosOk[gestionPuntosOk.length - 2].id : (gestionPuntos.length >= 2 ? gestionPuntos.length - 2 : 0));
+  const gestionIB = gestionIdxEf(gestionB, gestionPuntosOk.length >= 2 ? gestionPuntosOk[gestionPuntosOk.length - 1].id : Math.max(0, gestionPuntos.length - 1));
+  const gestionFilas = useMemo(
+    () => calcularTramoGestion(gestionPuntos, gestionTiendasEf, gestionIA, gestionIB),
+    [gestionPuntos, gestionTiendasEf.join("|"), gestionIA, gestionIB]
+  );
+  const gestionFilasOk = gestionFilas.filter((f) => f.ok);
+  const gestionTotales = gestionFilasOk.reduce((acc, f) => {
+    ["litros", "macarons", "grandiosos", "gofres", "creps"].forEach((k) => {
+      acc.ini[k] += f.inicial[k]; acc.fin[k] += f.final[k];
+    });
+    return acc;
+  }, { ini: { litros: 0, macarons: 0, grandiosos: 0, gofres: 0, creps: 0 }, fin: { litros: 0, macarons: 0, grandiosos: 0, gofres: 0, creps: 0 } });
+  // Periodo de ventas/traspasos que corresponde al tramo (por tienda), según se cuente al cierre o a la apertura
+  const gestionPeriodo = (f) => ({
+    desde: _sumaDiasIso(f.inicial.fecha, gestionCierre ? 1 : 0),
+    hasta: _sumaDiasIso(f.final.fecha, gestionCierre ? 0 : -1),
+  });
+
+  const handleAtajoTramo = (tipo) => {
+    const pk = gestionPuntosOk;
+    if (pk.length < 2) { setGestionMsg("Hacen falta al menos dos recuentos comunes a las tiendas seleccionadas."); return; }
+    setGestionMsg("");
+    const n = pk.length;
+    if (tipo === "ultimo") { setGestionA(pk[n - 2].id); setGestionB(pk[n - 1].id); }
+    else if (tipo === "anterior") {
+      if (n < 3) { setGestionMsg("No hay un tramo anterior."); return; }
+      setGestionA(pk[n - 3].id); setGestionB(pk[n - 2].id);
+    } else if (tipo === "mes") {
+      const ult = pk[n - 1].hasta.slice(0, 7);
+      const delMes = pk.filter((p) => p.desde.slice(0, 7) === ult);
+      if (delMes.length < 2) { setGestionMsg("El último mes solo tiene un recuento común."); return; }
+      setGestionA(delMes[0].id); setGestionB(delMes[delMes.length - 1].id);
+    } else if (tipo === "mesSiguiente") {
+      const a = gestionPuntos[gestionIA];
+      const d = _dateDeIso(a.desde); d.setMonth(d.getMonth() + 1);
+      const objetivo = _isoLocal(d);
+      let mejor = null, dm = Infinity;
+      pk.forEach((p) => { const dd = Math.abs(_difDiasIso(p.desde, objetivo)); if (dd < dm) { dm = dd; mejor = p; } });
+      if (!mejor || dm > 6 || mejor.id <= gestionIA) { setGestionMsg("No hay un recuento común hacia un mes después del punto de partida."); return; }
+      setGestionB(mejor.id);
+    }
+  };
+
+  const handleCargarTramoEnCosteReal = () => {
+    if (gestionFilasOk.length === 0) { setGestionMsg("Ninguna tienda tiene los dos recuentos del tramo."); return; }
+    const sin0 = { totalLitros: 0, macarons: 0, gofres: 0, creps: 0, macaronsGrandiosos: 0 };
+    setInvInicialFiles(gestionFilasOk.map((f) => _ficheroInventarioDeRecuento(f.inicial)));
+    setInvFinalFiles(gestionFilasOk.map((f) => _ficheroInventarioDeRecuento(f.final)));
+    setInvInicialManual({ ...sin0 });
+    setInvFinalManual({ ...sin0 });
+    setTraspasosAmbitoManual(null);
+    const periodos = gestionFilasOk.map(gestionPeriodo);
+    setTraspasosDesde(periodos.map((p) => p.desde).sort()[0]);
+    setTraspasosHasta(periodos.map((p) => p.hasta).sort().slice(-1)[0]);
+    setGestionMsg("");
+    setActiveTab("real");
   };
 
   const handleRemoveInventarioFile = (cual, fileName) => {
@@ -2279,6 +2771,8 @@ function CosteTeoricoApp() {
           {[
             ["teorico", "Coste Teórico"],
             ["real", "Coste Real"],
+            ["ventas", "Ventas por periodo"],
+            ["gestion", "Gestión"],
           ].map(([key, label]) => (
             <button
               key={key}
@@ -2300,10 +2794,354 @@ function CosteTeoricoApp() {
           ))}
         </div>
 
-        {!results && (
+        {!results && activeTab !== "ventas" && activeTab !== "gestion" && (
           <div style={{ background: "#FEF3E7", border: "1px solid #F5D9AE", borderRadius: 10, padding: "14px 16px", fontSize: 13.5, color: "#92400E", marginBottom: 22 }}>
             Pega o carga las ventas del mes arriba y pulsa <b>"Calcular coste teórico"</b> para ver esta pestaña
             {activeTab === "real" ? " (\"Coste Real\" también necesita las ventas, para poder compararlas con el inventario)" : ""}.
+          </div>
+        )}
+
+        {/* Pestaña: Gestión (recuentos y consumibles de la hoja "Il Costo — Datos") */}
+        {activeTab === "gestion" && (
+          <div style={{ marginBottom: 28 }}>
+            <p style={{ fontSize: 13, color: "#78716C", marginBottom: 14 }}>
+              Lee los recuentos (congelados) y los inventarios de consumibles que rellenan los managers en la hoja
+              <b> "Il Costo — Datos"</b>. Elige tiendas y un tramo "desde recuento … hasta recuento …" y cárgalo en <b>Coste Real</b>.
+            </p>
+
+            <div style={{ border: "1px solid #E5E0D5", borderRadius: 10, padding: 14, background: "#fff", marginBottom: 14 }}>
+              <div style={{ fontWeight: 700, fontSize: 13, marginBottom: 8 }}>Fuente de datos</div>
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                <input
+                  type="text"
+                  value={datosSheetId}
+                  onChange={(e) => setDatosSheetId(e.target.value)}
+                  placeholder='Enlace o ID de la hoja "Il Costo — Datos"'
+                  style={{ flex: "1 1 320px", border: "1px solid #E5E0D5", borderRadius: 7, padding: "7px 10px", fontSize: 13 }}
+                />
+                <button
+                  onClick={handleCargarDatos}
+                  disabled={datosLoading}
+                  style={{ background: "#B45309", color: "#fff", border: "none", borderRadius: 8, padding: "8px 16px", fontSize: 13, fontWeight: 600, cursor: datosLoading ? "wait" : "pointer", opacity: datosLoading ? 0.6 : 1 }}
+                >
+                  {datosLoading ? "Cargando…" : datosCarga ? "↻ Actualizar" : "Cargar datos"}
+                </button>
+              </div>
+              <div style={{ fontSize: 11.5, color: "#A8A29E", marginTop: 6 }}>
+                La hoja debe estar compartida como "Cualquier persona con el enlace puede ver". Solo se usan filas con Estado = OK.
+              </div>
+              {datosError && <div style={{ marginTop: 8, fontSize: 12.5, color: "#B91C1C" }}>⚠ {datosError}</div>}
+              {datosAviso && <div style={{ marginTop: 8, fontSize: 12.5, color: "#92400E" }}>⚠ {datosAviso}</div>}
+              {datosCarga && !datosError && (
+                <div style={{ marginTop: 8, fontSize: 12.5, color: "#57534E" }}>
+                  ✓ {datosRecuentos.length} recuentos · {datosConsumibles.length} inventarios de consumibles · {gestionPuntos.length} fechas de recuento · actualizado {datosCarga.toLocaleTimeString("es-ES")}
+                </div>
+              )}
+            </div>
+
+            {datosRecuentos.length > 0 && (
+              <>
+                {/* Tiendas */}
+                <div style={{ border: "1px solid #E5E0D5", borderRadius: 10, padding: 14, background: "#fff", marginBottom: 14 }}>
+                  <div style={{ fontWeight: 700, fontSize: 13, marginBottom: 8 }}>1 · Tiendas</div>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 12, alignItems: "center", fontSize: 12.5 }}>
+                    {gestionTiendasConDatos.map((t) => (
+                      <label key={t} style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                        <input
+                          type="checkbox"
+                          checked={gestionTiendasEf.includes(t)}
+                          onChange={(e) => {
+                            const base = gestionTiendas || gestionTiendasConDatos;
+                            setGestionTiendas(e.target.checked ? [...new Set([...base, t])] : base.filter((x) => x !== t));
+                            setGestionA(null); setGestionB(null);
+                          }}
+                        />
+                        {t}
+                      </label>
+                    ))}
+                  </div>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 10 }}>
+                    {[
+                      ["Todas", gestionTiendasConDatos],
+                      ["Naranjos", ["Patio de los Naranjos"]],
+                      ["Naranjos + Avenida", ["Patio de los Naranjos", "Sevilla Avenida"]],
+                    ].map(([label, lista]) => (
+                      <button
+                        key={label}
+                        onClick={() => { setGestionTiendas(lista.filter((t) => gestionTiendasConDatos.includes(t))); setGestionA(null); setGestionB(null); }}
+                        style={{ background: "#FEF3E7", border: "1px solid #F5D9AE", color: "#92400E", borderRadius: 14, padding: "3px 11px", fontSize: 12, cursor: "pointer" }}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Tramo */}
+                <div style={{ border: "1px solid #E5E0D5", borderRadius: 10, padding: 14, background: "#fff", marginBottom: 14 }}>
+                  <div style={{ fontWeight: 700, fontSize: 13, marginBottom: 8 }}>2 · Tramo</div>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 14, alignItems: "center", fontSize: 12.5 }}>
+                    {[["Desde el recuento", gestionIA, setGestionA], ["hasta el recuento", gestionIB, setGestionB]].map(([label, val, setter]) => (
+                      <label key={label}>
+                        {label}{" "}
+                        <select value={val} onChange={(e) => setter(parseInt(e.target.value, 10))} style={{ border: "1px solid #E5E0D5", borderRadius: 6, padding: "4px 7px", fontSize: 12.5 }}>
+                          {gestionPuntos.map((p) => {
+                            const faltan = gestionTiendasEf.filter((t) => !p.porTienda[t]);
+                            return <option key={p.id} value={p.id}>{_etiquetaPunto(p)}{faltan.length ? ` (faltan ${faltan.length})` : ""}</option>;
+                          })}
+                        </select>
+                      </label>
+                    ))}
+                  </div>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 10 }}>
+                    {[["ultimo", "Último tramo"], ["anterior", "Tramo anterior"], ["mes", "Primer → último recuento del mes"], ["mesSiguiente", "Mismo punto, un mes después"]].map(([k, label]) => (
+                      <button key={k} onClick={() => handleAtajoTramo(k)} style={{ background: "#FEF3E7", border: "1px solid #F5D9AE", color: "#92400E", borderRadius: 14, padding: "3px 11px", fontSize: 12, cursor: "pointer" }}>
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                  <div style={{ marginTop: 12, fontSize: 12.5, color: "#57534E" }}>
+                    Los recuentos se hacen:{" "}
+                    <label style={{ marginRight: 12 }}><input type="radio" checked={gestionCierre} onChange={() => setGestionCierre(true)} /> al cierre del día (las ventas del tramo empiezan al día siguiente)</label>
+                    <label><input type="radio" checked={!gestionCierre} onChange={() => setGestionCierre(false)} /> antes de abrir (las ventas empiezan ese mismo día)</label>
+                  </div>
+                  {gestionMsg && <div style={{ marginTop: 8, fontSize: 12.5, color: "#B91C1C" }}>{gestionMsg}</div>}
+                </div>
+
+                {/* Resultado del tramo */}
+                <div style={{ border: "1px solid #E5E0D5", borderRadius: 10, padding: 14, background: "#fff", marginBottom: 14 }}>
+                  <div style={{ fontWeight: 700, fontSize: 13, marginBottom: 8 }}>3 · Recuentos del tramo (cada tienda entre sus propios recuentos)</div>
+                  <div style={{ overflowX: "auto" }}>
+                    <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12.5 }}>
+                      <thead>
+                        <tr style={{ textAlign: "left", color: "#78716C", borderBottom: "1px solid #ECE4D6" }}>
+                          <th style={{ padding: "5px 6px" }}>Tienda</th>
+                          <th style={{ padding: "5px 6px" }}>Inicial → final</th>
+                          <th style={{ padding: "5px 6px", textAlign: "right" }}>Litros</th>
+                          <th style={{ padding: "5px 6px", textAlign: "right" }}>Macarons</th>
+                          <th style={{ padding: "5px 6px", textAlign: "right" }}>Grandiosos</th>
+                          <th style={{ padding: "5px 6px", textAlign: "right" }}>Gofres</th>
+                          <th style={{ padding: "5px 6px", textAlign: "right" }}>Creps</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {gestionFilas.map((f) => (
+                          <tr key={f.tienda} style={{ borderBottom: "1px solid #F3EEE4", opacity: f.ok ? 1 : 0.55 }}>
+                            <td style={{ padding: "5px 6px", fontWeight: 600 }}>{f.tienda}</td>
+                            {f.ok ? (
+                              <>
+                                <td style={{ padding: "5px 6px" }}>{_fmtIsoEs(f.inicial.fecha)} → {_fmtIsoEs(f.final.fecha)}</td>
+                                {[["litros"], ["macarons"], ["grandiosos"], ["gofres"], ["creps"]].map(([k]) => (
+                                  <td
+                                    key={k}
+                                    style={{ padding: "5px 6px", textAlign: "right", whiteSpace: "nowrap" }}
+                                    title={k === "litros" ? `Inicial: −13 ${_n2(f.inicial.litros13)} · −20 ${_n2(f.inicial.litros20)} · vitrina ${_n2(f.inicial.litrosVitrina)} — Final: −13 ${_n2(f.final.litros13)} · −20 ${_n2(f.final.litros20)} · vitrina ${_n2(f.final.litrosVitrina)}` : undefined}
+                                  >
+                                    {_n2(f.inicial[k])} → {_n2(f.final[k])}
+                                  </td>
+                                ))}
+                              </>
+                            ) : (
+                              <td colSpan={6} style={{ padding: "5px 6px", color: "#B45309" }}>
+                                {!f.inicial && !f.final ? "sin recuento en ninguno de los dos puntos" : !f.inicial ? "falta el recuento inicial" : !f.final ? "falta el recuento final" : "las fechas no están en orden"} — no se incluye
+                              </td>
+                            )}
+                          </tr>
+                        ))}
+                        {gestionFilasOk.length > 1 && (
+                          <tr style={{ fontWeight: 700, background: "#FAF6EE" }}>
+                            <td style={{ padding: "5px 6px" }} colSpan={2}>Total ({gestionFilasOk.length} tiendas)</td>
+                            {["litros", "macarons", "grandiosos", "gofres", "creps"].map((k) => (
+                              <td key={k} style={{ padding: "5px 6px", textAlign: "right", whiteSpace: "nowrap" }}>{_n2(gestionTotales.ini[k])} → {_n2(gestionTotales.fin[k])}</td>
+                            ))}
+                          </tr>
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                  <div style={{ fontSize: 11.5, color: "#A8A29E", marginTop: 8 }}>
+                    Pasa el ratón sobre los litros para ver el desglose −13 / −20 / vitrina. El consumo real (inicial + compras + traspasos − final) se calcula en Coste Real.
+                  </div>
+                </div>
+
+                {/* Consumibles */}
+                {datosConsumibles.length > 0 && gestionFilasOk.length > 0 && (
+                  <div style={{ border: "1px solid #E5E0D5", borderRadius: 10, padding: 14, background: "#fff", marginBottom: 14 }}>
+                    <div style={{ fontWeight: 700, fontSize: 13, marginBottom: 8 }}>Consumibles — valor del stock en esas fechas</div>
+                    <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12.5 }}>
+                      <thead>
+                        <tr style={{ textAlign: "left", color: "#78716C", borderBottom: "1px solid #ECE4D6" }}>
+                          <th style={{ padding: "5px 6px" }}>Tienda</th>
+                          <th style={{ padding: "5px 6px", textAlign: "right" }}>Inventario inicial</th>
+                          <th style={{ padding: "5px 6px", textAlign: "right" }}>Inventario final</th>
+                          <th style={{ padding: "5px 6px", textAlign: "right" }}>Final − inicial</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {gestionFilasOk.map((f) => {
+                          const ci = consumiblesCercano(datosConsumibles, f.tienda, f.inicial.fecha);
+                          const cf = consumiblesCercano(datosConsumibles, f.tienda, f.final.fecha);
+                          return (
+                            <tr key={f.tienda} style={{ borderBottom: "1px solid #F3EEE4" }}>
+                              <td style={{ padding: "5px 6px", fontWeight: 600 }}>{f.tienda}</td>
+                              <td style={{ padding: "5px 6px", textAlign: "right" }}>{ci ? `${fmtEUR(ci.valor)} (${_fmtIsoEs(ci.fecha)})` : <span style={{ color: "#B45309" }}>sin inventario</span>}</td>
+                              <td style={{ padding: "5px 6px", textAlign: "right" }}>{cf ? `${fmtEUR(cf.valor)} (${_fmtIsoEs(cf.fecha)})` : <span style={{ color: "#B45309" }}>sin inventario</span>}</td>
+                              <td style={{ padding: "5px 6px", textAlign: "right" }}>{ci && cf ? fmtEUR(cf.valor - ci.valor) : "—"}</td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                    <div style={{ fontSize: 11.5, color: "#A8A29E", marginTop: 8 }}>
+                      Se toma el inventario de consumibles más cercano al recuento (máx. 3 días). Es el valor del stock, no el consumo: falta sumar las compras de consumibles del tramo.
+                    </div>
+                  </div>
+                )}
+
+                {/* Ventas guardadas que cubren el tramo */}
+                {gestionFilasOk.length > 0 && (
+                  <div style={{ border: "1px solid #E5E0D5", borderRadius: 10, padding: 14, background: "#fff", marginBottom: 14 }}>
+                    <div style={{ fontWeight: 700, fontSize: 13, marginBottom: 8 }}>Ventas guardadas que cubren el tramo</div>
+                    {ventasBiblioteca.length === 0 ? (
+                      <div style={{ fontSize: 12.5, color: "#78716C" }}>No hay Excel de ventas guardados. Súbelos en la pestaña "Ventas por periodo" indicando sus fechas.</div>
+                    ) : (
+                      <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12.5 }}>
+                        <thead>
+                          <tr style={{ textAlign: "left", color: "#78716C", borderBottom: "1px solid #ECE4D6" }}>
+                            <th style={{ padding: "5px 6px" }}>Tienda</th>
+                            <th style={{ padding: "5px 6px" }}>Periodo de ventas del tramo</th>
+                            <th style={{ padding: "5px 6px" }}>Cobertura</th>
+                            <th style={{ padding: "5px 6px" }}>Archivos</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {gestionFilasOk.map((f) => {
+                            const per = gestionPeriodo(f);
+                            const cob = coberturaVentasTienda(ventasBiblioteca, f.tienda, per.desde, per.hasta);
+                            const completa = cob.total > 0 && cob.cubiertos === cob.total;
+                            const exacta = completa && cob.archivos.every((a) => a.desde >= per.desde && a.hasta <= per.hasta);
+                            return (
+                              <tr key={f.tienda} style={{ borderBottom: "1px solid #F3EEE4" }}>
+                                <td style={{ padding: "5px 6px", fontWeight: 600 }}>{f.tienda}</td>
+                                <td style={{ padding: "5px 6px" }}>{_fmtIsoEs(per.desde)} – {_fmtIsoEs(per.hasta)}</td>
+                                <td style={{ padding: "5px 6px", color: exacta ? "#166534" : completa ? "#92400E" : "#B91C1C" }}>
+                                  {exacta ? "✓ exacta" : completa ? "cubierta, pero con archivos que se salen del tramo" : `${cob.cubiertos}/${cob.total} días`}
+                                </td>
+                                <td style={{ padding: "5px 6px", color: "#57534E" }}>{cob.archivos.map((a) => `${a.fileName} (${_fmtIsoEs(a.desde)}–${_fmtIsoEs(a.hasta)})`).join(" · ") || "—"}</td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    )}
+                    <div style={{ fontSize: 11.5, color: "#A8A29E", marginTop: 8 }}>
+                      Los archivos de ventas se usan enteros (todavía sin prorratear por días). Para que el coste teórico sea comparable, lo ideal es "✓ exacta".
+                    </div>
+                  </div>
+                )}
+
+                <button
+                  onClick={handleCargarTramoEnCosteReal}
+                  disabled={gestionFilasOk.length === 0}
+                  style={{ background: "#B45309", color: "#fff", border: "none", borderRadius: 9, padding: "10px 20px", fontSize: 14, fontWeight: 700, cursor: gestionFilasOk.length ? "pointer" : "not-allowed", opacity: gestionFilasOk.length ? 1 : 0.5 }}
+                >
+                  Cargar este tramo en Coste Real →
+                </button>
+                <div style={{ fontSize: 11.5, color: "#A8A29E", marginTop: 6 }}>
+                  Sustituye los inventarios inicial y final y ajusta el periodo de traspasos. Revisa después las <b>compras del periodo</b> (facturas) y las ventas cargadas.
+                </div>
+              </>
+            )}
+          </div>
+        )}
+
+        {/* Pestaña: Ventas por periodo */}
+        {activeTab === "ventas" && (
+          <div style={{ marginBottom: 28 }}>
+            <p style={{ fontSize: 13, color: "#78716C", marginBottom: 14 }}>
+              Sube aquí los Excel de ventas por producto y <b>indica el periodo que cubre cada uno</b>. Se guardan en este
+              navegador; luego marca los que quieres analizar y pulsa "Cargar en el análisis". Los Excel de ventas no
+              traen fechas dentro, por eso las pones tú.
+            </p>
+            <label
+              htmlFor="ventas-periodo-input"
+              style={{ display: "inline-flex", alignItems: "center", gap: 8, cursor: "pointer", background: "#FEF3E7", border: "1px solid #F5D9AE", borderRadius: 9, padding: "8px 14px", fontSize: 13, fontWeight: 600, color: "#92400E" }}
+            >
+              📎 Añadir Excel de ventas
+            </label>
+            <input id="ventas-periodo-input" type="file" accept=".xls,.xlsx" multiple onChange={handleVentasArchivos} style={{ display: "none" }} />
+            {ventasMsg && <div style={{ marginTop: 10, fontSize: 12.5, color: "#B91C1C" }}>{ventasMsg}</div>}
+
+            {ventasPendientes.map((p) => (
+              <div key={p.tmpId} style={{ marginTop: 14, border: "1px solid #F5D9AE", background: "#FFFBF3", borderRadius: 10, padding: 14 }}>
+                <div style={{ fontWeight: 700, fontSize: 13, marginBottom: 4 }}>📄 {p.fileName}</div>
+                <div style={{ fontSize: 12, color: "#78716C", marginBottom: 10 }}>
+                  {p.tiendas.join(", ") || "tienda no detectada"} · {p.rows.length} líneas · venta neta {fmtEUR(_netaDeRows(p.rows))} · bruta {fmtEUR(_brutaDeRows(p.rows))}
+                </div>
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 12, alignItems: "center", fontSize: 12.5 }}>
+                  <label>Desde{" "}
+                    <input type="date" value={p.desde} onChange={(e) => setVentasPendientes((arr) => arr.map((x) => x.tmpId === p.tmpId ? { ...x, desde: e.target.value } : x))} style={{ border: "1px solid #E5E0D5", borderRadius: 6, padding: "4px 7px", fontSize: 12.5 }} />
+                  </label>
+                  <label>Hasta{" "}
+                    <input type="date" value={p.hasta} onChange={(e) => setVentasPendientes((arr) => arr.map((x) => x.tmpId === p.tmpId ? { ...x, hasta: e.target.value } : x))} style={{ border: "1px solid #E5E0D5", borderRadius: 6, padding: "4px 7px", fontSize: 12.5 }} />
+                  </label>
+                  <button onClick={() => handleGuardarPendiente(p.tmpId)} style={{ background: "#1F2937", color: "white", border: "none", borderRadius: 8, padding: "7px 14px", fontSize: 12.5, fontWeight: 600, cursor: "pointer" }}>Guardar</button>
+                  <button onClick={() => setVentasPendientes((arr) => arr.filter((x) => x.tmpId !== p.tmpId))} style={{ background: "none", border: "none", color: "#B91C1C", cursor: "pointer", fontSize: 12.5, textDecoration: "underline" }}>Descartar</button>
+                </div>
+              </div>
+            ))}
+
+            <div style={{ marginTop: 22, fontWeight: 700, fontSize: 14 }}>Archivos guardados ({ventasBiblioteca.length})</div>
+            {ventasBiblioteca.length === 0 ? (
+              <div style={{ fontSize: 13, color: "#9CA3AF", marginTop: 8 }}>Todavía no hay archivos guardados.</div>
+            ) : (
+              <div style={{ marginTop: 8, background: "#FFFFFF", border: "1px solid #ECE4D6", borderRadius: 14, overflowX: "auto" }}>
+                <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12.5 }}>
+                  <thead>
+                    <tr style={{ background: "#1F2937", color: "white", textAlign: "left" }}>
+                      <th style={{ padding: "7px 10px" }}>Usar</th>
+                      <th style={{ padding: "7px 10px" }}>Archivo</th>
+                      <th style={{ padding: "7px 10px" }}>Tiendas</th>
+                      <th style={{ padding: "7px 10px" }}>Periodo</th>
+                      <th style={{ padding: "7px 10px", textAlign: "right" }}>Líneas</th>
+                      <th style={{ padding: "7px 10px", textAlign: "right" }}>Venta neta</th>
+                      <th style={{ padding: "7px 10px", textAlign: "right" }}>Venta bruta</th>
+                      <th style={{ padding: "7px 10px" }}></th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {[...ventasBiblioteca].sort((a, b) => a.desde.localeCompare(b.desde)).map((x, i) => (
+                      <tr key={x.id} style={{ borderTop: "1px solid #F1EBDD", background: i % 2 ? "#FBF8F2" : "white" }}>
+                        <td style={{ padding: "6px 10px" }}><input type="checkbox" checked={!!ventasSel[x.id]} onChange={(e) => setVentasSel((s) => ({ ...s, [x.id]: e.target.checked }))} /></td>
+                        <td style={{ padding: "6px 10px" }}>{x.fileName}</td>
+                        <td style={{ padding: "6px 10px" }}>{x.tiendas.join(", ")}</td>
+                        <td style={{ padding: "6px 10px", whiteSpace: "nowrap" }}>{_fmtFechaIso(x.desde)} – {_fmtFechaIso(x.hasta)}</td>
+                        <td style={{ padding: "6px 10px", textAlign: "right" }}>{x.rows.length}</td>
+                        <td style={{ padding: "6px 10px", textAlign: "right" }}>{fmtEUR(_netaDeRows(x.rows))}</td>
+                        <td style={{ padding: "6px 10px", textAlign: "right", color: "#78716C" }}>{fmtEUR(_brutaDeRows(x.rows))}</td>
+                        <td style={{ padding: "6px 10px" }}><button onClick={() => handleEliminarVenta(x.id)} title="Eliminar" style={{ background: "none", border: "none", color: "#B91C1C", cursor: "pointer", fontSize: 14 }}>×</button></td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            {ventasSolapes.length > 0 && (
+              <div style={{ marginTop: 10, fontSize: 12.5, color: "#B45309" }}>
+                ⚠ Hay archivos seleccionados con periodos que se solapan para la misma tienda ({ventasSolapes.join("; ")}). Sus ventas se sumarían dos veces.
+              </div>
+            )}
+            {ventasSeleccionadas.length > 0 && (
+              <div style={{ marginTop: 14, display: "flex", flexWrap: "wrap", gap: 12, alignItems: "center" }}>
+                <button onClick={handleCargarVentasEnAnalisis} style={{ background: "#B45309", color: "white", border: "none", borderRadius: 9, padding: "9px 16px", fontSize: 13.5, fontWeight: 700, cursor: "pointer" }}>
+                  Cargar {ventasSeleccionadas.length} archivo{ventasSeleccionadas.length !== 1 ? "s" : ""} en el análisis
+                </button>
+                <span style={{ fontSize: 12.5, color: "#78716C" }}>
+                  Venta neta seleccionada: <b>{fmtEUR(ventasSeleccionadas.reduce((a, x) => a + _netaDeRows(x.rows), 0))}</b>
+                </span>
+              </div>
+            )}
           </div>
         )}
 
@@ -3137,6 +3975,150 @@ function CosteTeoricoApp() {
               )}
             </div>
 
+            {/* Traspasos entre tiendas */}
+            <div style={{ background: "#FFFFFF", border: "1px solid #ECE4D6", borderRadius: 14, padding: 18, marginBottom: 22 }}>
+              <button
+                onClick={() => setShowTraspasos((s) => !s)}
+                style={{ background: "none", border: "none", padding: 0, cursor: "pointer", fontSize: 14, fontWeight: 700, color: "#1F2937", display: "flex", alignItems: "center", gap: 6 }}
+              >
+                <span style={{ display: "inline-block", transform: showTraspasos ? "rotate(90deg)" : "none", transition: "transform 0.15s" }}>›</span>
+                🔁 Traspasos entre tiendas
+                {traspasosUltimaCarga && (
+                  <span style={{ fontWeight: 400, fontSize: 12.5, color: "#9CA3AF", marginLeft: 6 }}>
+                    ({traspasosCalc.usadas} línea{traspasosCalc.usadas !== 1 ? "s" : ""} con efecto
+                    {traspasosCalc.descartadas > 0 ? ` · ${traspasosCalc.descartadas} por revisar` : ""})
+                  </span>
+                )}
+              </button>
+              {showTraspasos && (
+                <div style={{ marginTop: 14 }}>
+                  <p style={{ fontSize: 12, color: "#9CA3AF", marginBottom: 10 }}>
+                    Lee la pestaña "Traspasos" (mensajes de Telegram ya interpretados). El consumo real de las tiendas
+                    seleccionadas pasa a ser <b>inicial + compras + traspasos recibidos − traspasos entregados − final</b>.
+                    Un traspaso entre dos tiendas seleccionadas se anula; solo cuentan los que entran o salen del conjunto.
+                  </p>
+                  <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 10, marginBottom: 10 }}>
+                    <button
+                      onClick={handleCargarTraspasos}
+                      disabled={traspasosLoading}
+                      style={{ background: "#FEF3E7", border: "1px solid #F5D9AE", borderRadius: 9, padding: "8px 14px", fontSize: 13, fontWeight: 600, color: "#92400E", cursor: traspasosLoading ? "default" : "pointer" }}
+                    >
+                      {traspasosLoading ? "Cargando…" : traspasosUltimaCarga ? "↻ Recargar de Google Sheets" : "Cargar de Google Sheets"}
+                    </button>
+                    {traspasosUltimaCarga && (
+                      <span style={{ fontSize: 12, color: "#78716C" }}>
+                        {traspasos.length} línea{traspasos.length !== 1 ? "s" : ""} leída{traspasos.length !== 1 ? "s" : ""} · {traspasosUltimaCarga.toLocaleTimeString("es-ES", { hour: "2-digit", minute: "2-digit" })}
+                      </span>
+                    )}
+                  </div>
+                  {traspasosError && <div style={{ fontSize: 12.5, color: "#B91C1C", marginBottom: 10 }}>{traspasosError}</div>}
+
+                  {traspasosUltimaCarga && (
+                    <>
+                      <div style={{ display: "flex", flexWrap: "wrap", gap: 14, alignItems: "center", marginBottom: 10, fontSize: 12.5 }}>
+                        <span style={{ fontWeight: 600 }}>Tiendas incluidas:</span>
+                        {TIENDAS.slice(1).map((t) => (
+                          <label key={t} style={{ display: "inline-flex", alignItems: "center", gap: 5, cursor: "pointer" }}>
+                            <input
+                              type="checkbox"
+                              checked={traspasosAmbito.includes(t)}
+                              onChange={() => setTraspasosAmbitoManual((prev) => {
+                                const base = prev || traspasosAmbito;
+                                return base.includes(t) ? base.filter((x) => x !== t) : [...base, t];
+                              })}
+                            />
+                            {t}
+                          </label>
+                        ))}
+                        {traspasosAmbitoManual && (
+                          <button onClick={() => setTraspasosAmbitoManual(null)} style={{ padding: "3px 9px", borderRadius: 7, border: "1px solid #D8CFBD", background: "white", cursor: "pointer", fontSize: 11.5 }}>
+                            Automático (según inventarios)
+                          </button>
+                        )}
+                      </div>
+                      <div style={{ display: "flex", flexWrap: "wrap", gap: 12, alignItems: "center", marginBottom: 10, fontSize: 12.5 }}>
+                        <span style={{ fontWeight: 600 }}>Periodo:</span>
+                        <label>desde{" "}
+                          <input type="date" value={traspasosDesde || (traspasosDesdeEf ? _isoLocal(traspasosDesdeEf) : "")} onChange={(e) => setTraspasosDesde(e.target.value)} style={{ border: "1px solid #E5E0D5", borderRadius: 6, padding: "3px 6px", fontSize: 12.5 }} />
+                        </label>
+                        <label>hasta{" "}
+                          <input type="date" value={traspasosHasta || (traspasosHastaEf ? _isoLocal(traspasosHastaEf) : "")} onChange={(e) => setTraspasosHasta(e.target.value)} style={{ border: "1px solid #E5E0D5", borderRadius: 6, padding: "3px 6px", fontSize: 12.5 }} />
+                        </label>
+                        {(traspasosDesde || traspasosHasta) && (
+                          <button onClick={() => { setTraspasosDesde(""); setTraspasosHasta(""); }} style={{ padding: "3px 9px", borderRadius: 7, border: "1px solid #D8CFBD", background: "white", cursor: "pointer", fontSize: 11.5 }}>
+                            Usar fechas de los inventarios
+                          </button>
+                        )}
+                        <label style={{ display: "inline-flex", alignItems: "center", gap: 5, cursor: "pointer", marginLeft: "auto" }}>
+                          <input type="checkbox" checked={traspasosAplicar} onChange={(e) => setTraspasosAplicar(e.target.checked)} />
+                          <b>Aplicar al consumo real</b>
+                        </label>
+                      </div>
+
+                      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 10, marginBottom: 12 }}>
+                        {[
+                          ["🍦 Helado", traspasosCalc.neto.litros, "L"],
+                          ["🍬 Macarons", traspasosCalc.neto.macarons, "ud."],
+                          ["🍬 Mac. Grandiosos", traspasosCalc.neto.macaronsGrandiosos, "ud."],
+                          ["🧇 Gofres", traspasosCalc.neto.gofres, "ud."],
+                          ["🥞 Creps", traspasosCalc.neto.creps, "ud."],
+                        ].map(([label, v, unit]) => (
+                          <div key={label} style={{ background: "#FBF8F2", border: "1px solid #F1EBDD", borderRadius: 10, padding: "8px 12px" }}>
+                            <div style={{ fontSize: 11.5, color: "#78716C" }}>{label} — neto</div>
+                            <div style={{ fontSize: 15, fontWeight: 700, color: Math.abs(v) < 0.0001 ? "#78716C" : v > 0 ? "#15803D" : "#B91C1C" }}>
+                              {v > 0 ? "+" : ""}{Number(v.toFixed(2)).toLocaleString("es-ES")} {unit}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                      {traspasosCalc.otros > 0 && (
+                        <div style={{ fontSize: 11.5, color: "#9CA3AF", marginBottom: 8 }}>
+                          {traspasosCalc.otros} línea{traspasosCalc.otros !== 1 ? "s" : ""} de consumibles u otros productos: se muestran abajo pero no afectan al cálculo.
+                        </div>
+                      )}
+
+                      {traspasosCalc.lineas.length > 0 && (
+                        <div style={{ overflowX: "auto", border: "1px solid #F1EBDD", borderRadius: 10 }}>
+                          <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
+                            <thead>
+                              <tr style={{ background: "#1F2937", color: "white", textAlign: "left" }}>
+                                <th style={{ padding: "5px 10px" }}>Fecha</th>
+                                <th style={{ padding: "5px 10px" }}>Entrega → Recibe</th>
+                                <th style={{ padding: "5px 10px" }}>Producto</th>
+                                <th style={{ padding: "5px 10px", textAlign: "right" }}>Cantidad</th>
+                                <th style={{ padding: "5px 10px", textAlign: "right" }}>Efecto</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {traspasosCalc.lineas.slice(0, 60).map((t, i) => (
+                                <tr key={i} style={{ borderTop: "1px solid #F1EBDD" }}>
+                                  <td style={{ padding: "4px 10px" }}>{t.fecha ? t.fecha.toLocaleDateString("es-ES") : "—"}</td>
+                                  <td style={{ padding: "4px 10px" }}>{t.origen} → {t.destino}</td>
+                                  <td style={{ padding: "4px 10px" }}>{t.producto}{t.materia && t.materia !== "otro" ? <span style={{ color: "#9CA3AF" }}> · {t.materia.replace("_", " ")}</span> : null}</td>
+                                  <td style={{ padding: "4px 10px", textAlign: "right" }}>{t.cantidad}{t.unidad ? ` ${t.unidad}` : ""}</td>
+                                  <td style={{ padding: "4px 10px", textAlign: "right", fontWeight: 600, color: typeof t.efecto === "number" ? (t.efecto > 0 ? "#15803D" : "#B91C1C") : "#9CA3AF" }}>
+                                    {typeof t.efecto === "number" ? `${t.efecto > 0 ? "+" : ""}${Number(t.efecto.toFixed(2)).toLocaleString("es-ES")}` : t.efecto}
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                          {traspasosCalc.lineas.length > 60 && (
+                            <div style={{ padding: "6px 10px", fontSize: 11.5, color: "#9CA3AF" }}>Mostrando 60 de {traspasosCalc.lineas.length} líneas.</div>
+                          )}
+                        </div>
+                      )}
+                      {traspasosCalc.descartadas > 0 && (
+                        <div style={{ marginTop: 8, fontSize: 12, color: "#B45309" }}>
+                          ⚠ {traspasosCalc.descartadas} línea{traspasosCalc.descartadas !== 1 ? "s" : ""} con Estado distinto de OK (REVISAR o ANULADO): no se cuentan. Corrígelas en la hoja y recarga.
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
+
             {/* Comparación Real vs Teórico */}
             {costeReal ? (
               <>
@@ -3162,6 +4144,15 @@ function CosteTeoricoApp() {
                 {ventaNetaEditada && (
                   <div style={{ fontSize: 11.5, color: "#9CA3AF", marginBottom: 8 }}>
                     Extrapolación: con la venta editada, el consumo teórico (L, ud. y €) y la venta de cada familia se escalan proporcionalmente a {fmtPct((ventaNetaUsada / (ventaNetaArchivos || 1)) * 100)} de la venta de los archivos. El consumo real no cambia, así que la diferencia real − teórico y el % real sí se mueven; el % teórico se mantiene.
+                  </div>
+                )}
+                {traspasosHayEfecto && (
+                  <div style={{ fontSize: 11.5, color: "#9CA3AF", marginBottom: 8 }}>
+                    El consumo real incluye traspasos netos entre tiendas:{" "}
+                    {[
+                      ["helado", traspasosNeto.litros, "L"], ["macarons", traspasosNeto.macarons, "ud."],
+                      ["mac. grandiosos", traspasosNeto.macaronsGrandiosos, "ud."], ["gofres", traspasosNeto.gofres, "ud."], ["creps", traspasosNeto.creps, "ud."],
+                    ].filter(([, v]) => Math.abs(v) > 0.0001).map(([n, v, u]) => `${n} ${v > 0 ? "+" : ""}${Number(v.toFixed(2)).toLocaleString("es-ES")} ${u}`).join(" · ")}.
                   </div>
                 )}
                 <div style={{ background: "#FFFFFF", border: "1px solid #ECE4D6", borderRadius: 14, overflow: "hidden", marginBottom: 10 }}>
