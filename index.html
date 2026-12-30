@@ -492,7 +492,7 @@ const HEADER_WORDS = ["producto", "articulo", "artículo", "item", "nombretienda
 
 // Sube este número cada vez que se publique un cambio, para poder comprobar a simple
 // vista (pie de página) si el navegador está sirviendo la versión desplegada más reciente.
-const IL_COSTO_VERSION = "2025-09-20.17";
+const IL_COSTO_VERSION = "2025-09-20.18";
 
 // IDs de los Google Sheets de inventario semanal de congelados, uno por tienda. Cada uno
 // debe estar compartido como "Cualquier persona con el enlace puede ver" para que la lectura
@@ -998,7 +998,7 @@ function calcularNetoTraspasos(traspasos, ambito, desde, hasta) {
 // (rellenados por los managers con el formulario y la página de consumibles). Permite elegir tiendas y
 // un tramo "desde recuento X hasta recuento Y" y cargarlo en Coste Real.
 // ---------------------------------------------------------------------------
-const GOOGLE_SHEET_DATOS = ""; // opcional: ID del documento "Il Costo — Datos" (también se puede pegar en la app)
+const GOOGLE_SHEET_DATOS = "1LUAOalgkI9aPh4tpvBy3b3xgKAdsoIPB_QThC5f8zN4"; // hoja "Il Costo - Datos" (Recuentos, Consumibles, Traspasos)
 const TAB_RECUENTOS = "Recuentos";
 const TAB_CONSUMIBLES = "Consumibles";
 
@@ -1611,6 +1611,8 @@ function CosteTeoricoApp() {
   const [gestionB, setGestionB] = useState(null);
   const [gestionCierre, setGestionCierre] = useState(true); // true: el recuento se hace al cierre del día
   const [gestionMsg, setGestionMsg] = useState("");
+  const [gestionTipo, setGestionTipo] = useState("congelados"); // "congelados" | "consumibles"
+  const autoCargaRef = useRef(false);
   const [ventasDashId, setVentasDashId] = useState(GOOGLE_SHEET_VENTAS);
   const [ventasDash, setVentasDash] = useState([]);
   const [ventasDashCarga, setVentasDashCarga] = useState(null);
@@ -1772,11 +1774,11 @@ function CosteTeoricoApp() {
         if (vb && vb.value) setVentasBiblioteca(JSON.parse(vb.value));
       } catch (e) {}
       try {
-        const ds = await storage.get("il_costo_datos_sheet_id", false);
+        const ds = await storage.get("il_costo_datos_sheet_id_v2", false);
         if (ds && ds.value) setDatosSheetId(ds.value);
       } catch (e) {}
       try {
-        const vs = await storage.get("il_costo_ventas_dash_id", false);
+        const vs = await storage.get("il_costo_ventas_dash_id_v2", false);
         if (vs && vs.value) setVentasDashId(vs.value);
       } catch (e) {}
       setLoaded(true);
@@ -1797,11 +1799,11 @@ function CosteTeoricoApp() {
 
   useEffect(() => {
     if (!loaded) return;
-    storage.set("il_costo_datos_sheet_id", datosSheetId, false).catch(() => {});
+    storage.set("il_costo_datos_sheet_id_v2", datosSheetId, false).catch(() => {});
   }, [datosSheetId, loaded]);
   useEffect(() => {
     if (!loaded) return;
-    storage.set("il_costo_ventas_dash_id", ventasDashId, false).catch(() => {});
+    storage.set("il_costo_ventas_dash_id_v2", ventasDashId, false).catch(() => {});
   }, [ventasDashId, loaded]);
 
   // Guardar automáticamente inventarios (manual + archivos) y facturas confirmadas cuando cambian.
@@ -2468,12 +2470,14 @@ function CosteTeoricoApp() {
     }
   };
 
+  const gestionEsConsumibles = gestionTipo === "consumibles";
+  const gestionRegistros = gestionEsConsumibles ? datosConsumibles : datosRecuentos;
   const gestionTiendasConDatos = useMemo(
-    () => TIENDAS.slice(1).filter((t) => datosRecuentos.some((r) => r.tienda === t)),
-    [datosRecuentos]
+    () => TIENDAS.slice(1).filter((t) => gestionRegistros.some((r) => r.tienda === t)),
+    [gestionRegistros]
   );
   const gestionTiendasEf = (gestionTiendas || gestionTiendasConDatos).filter((t) => gestionTiendasConDatos.includes(t));
-  const gestionPuntos = useMemo(() => agruparPuntosRecuento(datosRecuentos), [datosRecuentos]);
+  const gestionPuntos = useMemo(() => agruparPuntosRecuento(gestionRegistros), [gestionRegistros]);
   // puntos en los que TODAS las tiendas seleccionadas tienen recuento (sirven para los atajos)
   const gestionPuntosOk = gestionPuntos.filter((p) => gestionTiendasEf.length > 0 && gestionTiendasEf.every((t) => p.porTienda[t]));
   const gestionIdxEf = (v, def) => (v !== null && v !== undefined && gestionPuntos[v] ? v : def);
@@ -2486,10 +2490,23 @@ function CosteTeoricoApp() {
   const gestionFilasOk = gestionFilas.filter((f) => f.ok);
   const gestionTotales = gestionFilasOk.reduce((acc, f) => {
     ["litros", "macarons", "grandiosos", "gofres", "creps"].forEach((k) => {
-      acc.ini[k] += f.inicial[k]; acc.fin[k] += f.final[k];
+      acc.ini[k] += f.inicial[k] || 0; acc.fin[k] += f.final[k] || 0;
     });
     return acc;
   }, { ini: { litros: 0, macarons: 0, grandiosos: 0, gofres: 0, creps: 0 }, fin: { litros: 0, macarons: 0, grandiosos: 0, gofres: 0, creps: 0 } });
+  // Consumibles: valor del stock inicial/final del tramo, total y por categoría
+  const gestionConsDetalle = gestionEsConsumibles
+    ? gestionFilasOk.reduce((acc, f) => {
+        acc.ini += f.inicial.valor || 0; acc.fin += f.final.valor || 0;
+        const cats = new Set([...Object.keys(f.inicial.porCategoria || {}), ...Object.keys(f.final.porCategoria || {})]);
+        cats.forEach((c) => {
+          acc.cat[c] = acc.cat[c] || { ini: 0, fin: 0 };
+          acc.cat[c].ini += (f.inicial.porCategoria || {})[c] || 0;
+          acc.cat[c].fin += (f.final.porCategoria || {})[c] || 0;
+        });
+        return acc;
+      }, { ini: 0, fin: 0, cat: {} })
+    : null;
   // Periodo de ventas/traspasos que corresponde al tramo (por tienda), según se cuente al cierre o a la apertura
   const gestionPeriodo = (f) => ({
     desde: _sumaDiasIso(f.inicial.fecha, gestionCierre ? 1 : 0),
@@ -2522,6 +2539,7 @@ function CosteTeoricoApp() {
   };
 
   const handleCargarTramoEnCosteReal = () => {
+    if (gestionEsConsumibles) return;
     if (gestionFilasOk.length === 0) { setGestionMsg("Ninguna tienda tiene los dos recuentos del tramo."); return; }
     const sin0 = { totalLitros: 0, macarons: 0, gofres: 0, creps: 0, macaronsGrandiosos: 0 };
     setInvInicialFiles(gestionFilasOk.map((f) => _ficheroInventarioDeRecuento(f.inicial)));
@@ -2567,6 +2585,12 @@ function CosteTeoricoApp() {
     if (_idDeHoja(datosSheetId)) tareas.push(handleCargarDatos());
     await Promise.all(tareas);
   };
+  useEffect(() => {
+    if (activeTab === "gestion" && loaded && !autoCargaRef.current) {
+      autoCargaRef.current = true;
+      handleCargarTodo();
+    }
+  }, [activeTab, loaded]);
   const ventasDashUltima = ventasDash.length ? ventasDash[ventasDash.length - 1].fecha : "";
   const ventasConsHastaEf = ventasConsHasta || ventasDashUltima;
   const ventasConsDesdeEf = ventasConsDesde || (ventasDashUltima ? _sumaDiasIso(ventasDashUltima, -6) : "");
@@ -2974,13 +2998,6 @@ function CosteTeoricoApp() {
             <div style={{ border: "1px solid #E5E0D5", borderRadius: 10, padding: 14, background: "#fff", marginBottom: 14 }}>
               <div style={{ fontWeight: 700, fontSize: 13, marginBottom: 8 }}>Fuente de datos</div>
               <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-                <input
-                  type="text"
-                  value={datosSheetId}
-                  onChange={(e) => setDatosSheetId(e.target.value)}
-                  placeholder='Enlace o ID de la hoja "Il Costo — Datos"'
-                  style={{ flex: "1 1 320px", border: "1px solid #E5E0D5", borderRadius: 7, padding: "7px 10px", fontSize: 13 }}
-                />
                 <button
                   onClick={handleCargarTodo}
                   disabled={datosLoading || ventasDashLoading}
@@ -2990,18 +3007,19 @@ function CosteTeoricoApp() {
                 </button>
               </div>
               <div style={{ fontSize: 11.5, color: "#A8A29E", marginTop: 6 }}>
-                La hoja debe estar compartida como "Cualquier persona con el enlace puede ver". Solo se usan filas con Estado = OK.
+                Se leen las hojas "Il Costo - Datos" (recuentos y consumibles) y la del dashboard (venta diaria). Solo se usan filas con Estado = OK.
               </div>
-              <div style={{ marginTop: 10 }}>
-                <input
-                  type="text"
-                  value={ventasDashId}
-                  onChange={(e) => setVentasDashId(e.target.value)}
-                  placeholder="Enlace o ID de la hoja de ventas del dashboard"
-                  style={{ width: "100%", border: "1px solid #E5E0D5", borderRadius: 7, padding: "7px 10px", fontSize: 13 }}
-                />
-                <div style={{ fontSize: 11.5, color: "#A8A29E", marginTop: 4 }}>Hoja de ventas diarias (la de tu dashboard, pestaña "Venta Diaria").</div>
-              </div>
+              <details style={{ marginTop: 10 }}>
+                <summary style={{ fontSize: 11.5, color: "#A8A29E", cursor: "pointer" }}>Cambiar las hojas de origen (avanzado)</summary>
+                <div style={{ marginTop: 8, display: "grid", gap: 8 }}>
+                  <label style={{ fontSize: 12, color: "#57534E" }}>Hoja "Il Costo - Datos"
+                    <input type="text" value={datosSheetId} onChange={(e) => setDatosSheetId(e.target.value)} style={{ width: "100%", border: "1px solid #E5E0D5", borderRadius: 7, padding: "6px 10px", fontSize: 12.5, marginTop: 3 }} />
+                  </label>
+                  <label style={{ fontSize: 12, color: "#57534E" }}>Hoja de ventas del dashboard (pestañas "Venta Diaria" y "Table1")
+                    <input type="text" value={ventasDashId} onChange={(e) => setVentasDashId(e.target.value)} style={{ width: "100%", border: "1px solid #E5E0D5", borderRadius: 7, padding: "6px 10px", fontSize: 12.5, marginTop: 3 }} />
+                  </label>
+                </div>
+              </details>
               {ventasDashError && <div style={{ marginTop: 8, fontSize: 12.5, color: "#B91C1C" }}>⚠ Ventas: {ventasDashError}</div>}
               {ventasDashCarga && !ventasDashError && (
                 <div style={{ marginTop: 8, fontSize: 12.5, color: "#57534E" }}>
@@ -3081,10 +3099,23 @@ function CosteTeoricoApp() {
               )}
             </div>
 
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center", marginBottom: 14 }}>
+              <span style={{ fontSize: 12.5, color: "#57534E", fontWeight: 600 }}>Tipo de inventario:</span>
+              {[["congelados", "❄ Congelados (helado, macarons, gofres, creps)"], ["consumibles", "📦 Consumibles"]].map(([k, label]) => (
+                <button
+                  key={k}
+                  onClick={() => { setGestionTipo(k); setGestionA(null); setGestionB(null); setGestionMsg(""); }}
+                  style={{ background: gestionTipo === k ? "#B45309" : "#FEF3E7", color: gestionTipo === k ? "#fff" : "#92400E", border: "1px solid #F5D9AE", borderRadius: 16, padding: "5px 14px", fontSize: 12.5, fontWeight: 600, cursor: "pointer" }}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
                 {/* Inventarios disponibles (desplegable) */}
-                <details open={datosRecuentos.length === 0} style={{ border: "1px solid #E5E0D5", borderRadius: 10, padding: "10px 14px", background: "#fff", marginBottom: 14 }}>
+                <details open={gestionRegistros.length === 0} style={{ border: "1px solid #E5E0D5", borderRadius: 10, padding: "10px 14px", background: "#fff", marginBottom: 14 }}>
                   <summary style={{ fontWeight: 700, fontSize: 13, cursor: "pointer" }}>
-                    Inventarios disponibles ({gestionPuntos.length} fechas de recuento · {datosConsumibles.length} inventarios de consumibles)
+                    Inventarios disponibles de {gestionEsConsumibles ? "consumibles" : "congelados"} ({gestionPuntos.length} fechas · {gestionRegistros.length} {gestionEsConsumibles ? "inventarios" : "recuentos"})
                   </summary>
                   <div style={{ marginTop: 12 }}>
                     {gestionPuntos.length === 0 && (
@@ -3092,14 +3123,16 @@ function CosteTeoricoApp() {
                         {datosError
                           ? `No hay inventarios cargados: ${datosError}`
                           : datosCarga
-                            ? 'La hoja se ha leído, pero no hay ningún recuento con Estado = OK en la pestaña "Recuentos".'
-                            : 'Aún no se ha cargado ningún inventario. Pega arriba el enlace de la hoja "Il Costo — Datos" y pulsa "Cargar datos".'}
+                            ? (gestionEsConsumibles
+                                ? 'Todavía no hay ningún inventario de consumibles con Estado = OK en la pestaña "Consumibles".'
+                                : 'La hoja se ha leído, pero no hay ningún recuento con Estado = OK en la pestaña "Recuentos".')
+                            : datosLoading ? "Cargando inventarios…" : 'Aún no se han cargado los inventarios. Pulsa "Cargar datos".'}
                       </div>
                     )}
                     {gestionPuntos.length > 0 && (
                       <>
                     <div style={{ fontSize: 12, color: "#78716C", marginBottom: 6 }}>
-                      Recuento de congelados de cada tienda en cada fecha. <b>+C</b> = hay también inventario de consumibles (±3 días).
+                      {gestionEsConsumibles ? "Inventario de consumibles de cada tienda en cada fecha." : <>Recuento de congelados de cada tienda en cada fecha. <b>+C</b> = hay también inventario de consumibles (±3 días).</>}
                     </div>
                     <div style={{ overflowX: "auto" }}>
                       <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12.5 }}>
@@ -3120,9 +3153,9 @@ function CosteTeoricoApp() {
                               {gestionTiendasConDatos.map((t) => {
                                 const r = p.porTienda[t];
                                 if (!r) return <td key={t} style={{ padding: "5px 6px", color: "#C9C2B5" }}>—</td>;
-                                const c = consumiblesCercano(datosConsumibles, t, r.fecha);
+                                const c = gestionEsConsumibles ? null : consumiblesCercano(datosConsumibles, t, r.fecha);
                                 return (
-                                  <td key={t} style={{ padding: "5px 6px", whiteSpace: "nowrap" }} title={`${_n2(r.litros)} L · ${r.responsable || ""}`}>
+                                  <td key={t} style={{ padding: "5px 6px", whiteSpace: "nowrap" }} title={gestionEsConsumibles ? fmtEUR(r.valor) : `${_n2(r.litros)} L · ${r.responsable || ""}`}>
                                     {_dateDeIso(r.fecha).toLocaleDateString("es-ES", { day: "numeric", month: "numeric" })}
                                     {c ? <span style={{ color: "#166534" }}> +C</span> : null}
                                   </td>
@@ -3176,7 +3209,7 @@ function CosteTeoricoApp() {
                   </div>
                 </details>
 
-            {datosRecuentos.length > 0 && (
+            {gestionRegistros.length > 0 && (
               <>
                 {/* Tiendas */}
                 <div style={{ border: "1px solid #E5E0D5", borderRadius: 10, padding: 14, background: "#fff", marginBottom: 14 }}>
@@ -3245,6 +3278,7 @@ function CosteTeoricoApp() {
                   {gestionMsg && <div style={{ marginTop: 8, fontSize: 12.5, color: "#B91C1C" }}>{gestionMsg}</div>}
                 </div>
 
+                {!gestionEsConsumibles && (<>
                 {/* Resultado del tramo */}
                 <div style={{ border: "1px solid #E5E0D5", borderRadius: 10, padding: 14, background: "#fff", marginBottom: 14 }}>
                   <div style={{ fontWeight: 700, fontSize: 13, marginBottom: 8 }}>3 · Recuentos del tramo (cada tienda entre sus propios recuentos)</div>
@@ -3301,6 +3335,79 @@ function CosteTeoricoApp() {
                   </div>
                 </div>
 
+                </>)}
+                {gestionEsConsumibles && (
+                  <div style={{ border: "1px solid #E5E0D5", borderRadius: 10, padding: 14, background: "#fff", marginBottom: 14 }}>
+                    <div style={{ fontWeight: 700, fontSize: 13, marginBottom: 8 }}>3 · Inventarios de consumibles del tramo (cada tienda entre sus propios inventarios)</div>
+                    <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12.5 }}>
+                      <thead>
+                        <tr style={{ textAlign: "left", color: "#78716C", borderBottom: "1px solid #ECE4D6" }}>
+                          <th style={{ padding: "5px 6px" }}>Tienda</th>
+                          <th style={{ padding: "5px 6px" }}>Inicial → final</th>
+                          <th style={{ padding: "5px 6px", textAlign: "right" }}>Valor inicial</th>
+                          <th style={{ padding: "5px 6px", textAlign: "right" }}>Valor final</th>
+                          <th style={{ padding: "5px 6px", textAlign: "right" }}>Final − inicial</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {gestionFilas.map((f) => (
+                          <tr key={f.tienda} style={{ borderBottom: "1px solid #F3EEE4", opacity: f.ok ? 1 : 0.55 }}>
+                            <td style={{ padding: "5px 6px", fontWeight: 600 }}>{f.tienda}</td>
+                            {f.ok ? (
+                              <>
+                                <td style={{ padding: "5px 6px" }}>{_fmtIsoEs(f.inicial.fecha)} → {_fmtIsoEs(f.final.fecha)}</td>
+                                <td style={{ padding: "5px 6px", textAlign: "right" }}>{fmtEUR(f.inicial.valor)}</td>
+                                <td style={{ padding: "5px 6px", textAlign: "right" }}>{fmtEUR(f.final.valor)}</td>
+                                <td style={{ padding: "5px 6px", textAlign: "right" }}>{fmtEUR(f.final.valor - f.inicial.valor)}</td>
+                              </>
+                            ) : (
+                              <td colSpan={4} style={{ padding: "5px 6px", color: "#B45309" }}>
+                                {!f.inicial && !f.final ? "sin inventario en ninguno de los dos puntos" : !f.inicial ? "falta el inventario inicial" : !f.final ? "falta el inventario final" : "las fechas no están en orden"} — no se incluye
+                              </td>
+                            )}
+                          </tr>
+                        ))}
+                        {gestionFilasOk.length > 1 && gestionConsDetalle && (
+                          <tr style={{ fontWeight: 700, background: "#FAF6EE" }}>
+                            <td style={{ padding: "5px 6px" }} colSpan={2}>Total ({gestionFilasOk.length} tiendas)</td>
+                            <td style={{ padding: "5px 6px", textAlign: "right" }}>{fmtEUR(gestionConsDetalle.ini)}</td>
+                            <td style={{ padding: "5px 6px", textAlign: "right" }}>{fmtEUR(gestionConsDetalle.fin)}</td>
+                            <td style={{ padding: "5px 6px", textAlign: "right" }}>{fmtEUR(gestionConsDetalle.fin - gestionConsDetalle.ini)}</td>
+                          </tr>
+                        )}
+                      </tbody>
+                    </table>
+                    {gestionConsDetalle && Object.keys(gestionConsDetalle.cat).length > 0 && (
+                      <>
+                        <div style={{ fontWeight: 700, fontSize: 12.5, margin: "14px 0 6px" }}>Por categoría (tiendas del tramo)</div>
+                        <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12.5 }}>
+                          <thead>
+                            <tr style={{ textAlign: "left", color: "#78716C", borderBottom: "1px solid #ECE4D6" }}>
+                              <th style={{ padding: "5px 6px" }}>Categoría</th>
+                              <th style={{ padding: "5px 6px", textAlign: "right" }}>Inicial</th>
+                              <th style={{ padding: "5px 6px", textAlign: "right" }}>Final</th>
+                              <th style={{ padding: "5px 6px", textAlign: "right" }}>Final − inicial</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {Object.entries(gestionConsDetalle.cat).map(([c, v]) => (
+                              <tr key={c} style={{ borderBottom: "1px solid #F3EEE4" }}>
+                                <td style={{ padding: "5px 6px" }}>{c}</td>
+                                <td style={{ padding: "5px 6px", textAlign: "right" }}>{fmtEUR(v.ini)}</td>
+                                <td style={{ padding: "5px 6px", textAlign: "right" }}>{fmtEUR(v.fin)}</td>
+                                <td style={{ padding: "5px 6px", textAlign: "right" }}>{fmtEUR(v.fin - v.ini)}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </>
+                    )}
+                    <div style={{ fontSize: 11.5, color: "#A8A29E", marginTop: 8 }}>
+                      Es el valor del stock (a los precios del catálogo), no el consumo: el consumo de consumibles sería inicial + compras − final, y las compras de consumibles todavía no están conectadas.
+                    </div>
+                  </div>
+                )}
+
                 {/* Venta neta del tramo según el dashboard */}
                 {gestionFilasOk.length > 0 && ventasDash.length > 0 && (
                   <div style={{ border: "1px solid #E5E0D5", borderRadius: 10, padding: 14, background: "#fff", marginBottom: 14 }}>
@@ -3341,7 +3448,7 @@ function CosteTeoricoApp() {
                 )}
 
                 {/* Consumibles */}
-                {datosConsumibles.length > 0 && gestionFilasOk.length > 0 && (
+                {!gestionEsConsumibles && datosConsumibles.length > 0 && gestionFilasOk.length > 0 && (
                   <div style={{ border: "1px solid #E5E0D5", borderRadius: 10, padding: 14, background: "#fff", marginBottom: 14 }}>
                     <div style={{ fontWeight: 700, fontSize: 13, marginBottom: 8 }}>Consumibles — valor del stock en esas fechas</div>
                     <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12.5 }}>
@@ -3416,6 +3523,10 @@ function CosteTeoricoApp() {
                   </div>
                 )}
 
+                {gestionEsConsumibles ? (
+                  <div style={{ fontSize: 12, color: "#78716C" }}>Los consumibles no se cargan en Coste Real (que trabaja con helado, macarons, gofres y creps). Cambia a "Congelados" para cargar un tramo.</div>
+                ) : (
+                  <>
                 <button
                   onClick={handleCargarTramoEnCosteReal}
                   disabled={gestionFilasOk.length === 0}
@@ -3426,6 +3537,8 @@ function CosteTeoricoApp() {
                 <div style={{ fontSize: 11.5, color: "#A8A29E", marginTop: 6 }}>
                   Sustituye los inventarios inicial y final y ajusta el periodo de traspasos. Revisa después las <b>compras del periodo</b> (facturas) y las ventas cargadas.
                 </div>
+                  </>
+                )}
               </>
             )}
           </div>
