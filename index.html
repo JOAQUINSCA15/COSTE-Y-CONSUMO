@@ -1,5 +1,18 @@
-import React, { useState, useMemo, useEffect, useCallback, useRef } from "react";
-import * as XLSX from "xlsx";
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Il Costo · Amorino</title>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js" crossorigin></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js" crossorigin></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js" crossorigin></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.5/babel.min.js" crossorigin></script>
+  </head>
+  <body style="margin:0;">
+    <div id="root"></div>
+    <script type="text/babel" data-presets="react">
+const { useState, useMemo, useEffect, useCallback, useRef, Fragment } = React;
 
 // ---------------------------------------------------------------------------
 // Datos base: escandallos (ratio de coste = coste / precio de venta)
@@ -1496,7 +1509,31 @@ function IngredientBreakdown({ detalle, colSpan }) {
   );
 }
 
-export default function CosteTeoricoApp() {
+// ---------------------------------------------------------------------------
+// Almacenamiento persistente: localStorage del navegador (versión standalone).
+// En el artefacto de Claude.ai se usa window.storage; aquí, fuera de ese
+// entorno, usamos localStorage con la misma interfaz mínima que necesitamos.
+// ---------------------------------------------------------------------------
+const storage = {
+  async get(key) {
+    try {
+      const raw = window.localStorage.getItem(key);
+      return raw === null ? null : { value: raw };
+    } catch (e) {
+      return null;
+    }
+  },
+  async set(key, value) {
+    try {
+      window.localStorage.setItem(key, value);
+      return { key, value };
+    } catch (e) {
+      return null;
+    }
+  },
+};
+
+function CosteTeoricoApp() {
   const [rawInput, setRawInput] = useState("");
   const [parsedRows, setParsedRows] = useState(null);
   const [skippedCount, setSkippedCount] = useState(0);
@@ -1651,47 +1688,47 @@ export default function CosteTeoricoApp() {
   useEffect(() => {
     (async () => {
       try {
-        const a = await window.storage.get("custom_aliases", false);
+        const a = await storage.get("custom_aliases", false);
         if (a && a.value) setCustomAliases(JSON.parse(a.value));
       } catch (e) {}
       try {
-        const r = await window.storage.get("ratio_overrides", false);
+        const r = await storage.get("ratio_overrides", false);
         if (r && r.value) setRatioOverrides(JSON.parse(r.value));
       } catch (e) {}
       try {
-        const im = await window.storage.get("il_costo_inv_inicial_manual", false);
+        const im = await storage.get("il_costo_inv_inicial_manual", false);
         if (im && im.value) setInvInicialManual(JSON.parse(im.value));
       } catch (e) {}
       try {
-        const fm = await window.storage.get("il_costo_inv_final_manual", false);
+        const fm = await storage.get("il_costo_inv_final_manual", false);
         if (fm && fm.value) setInvFinalManual(JSON.parse(fm.value));
       } catch (e) {}
       try {
-        const ifiles = await window.storage.get("il_costo_inv_inicial_files", false);
+        const ifiles = await storage.get("il_costo_inv_inicial_files", false);
         if (ifiles && ifiles.value) setInvInicialFiles(reviveInvFiles(JSON.parse(ifiles.value)));
       } catch (e) {}
       try {
-        const ffiles = await window.storage.get("il_costo_inv_final_files", false);
+        const ffiles = await storage.get("il_costo_inv_final_files", false);
         if (ffiles && ffiles.value) setInvFinalFiles(reviveInvFiles(JSON.parse(ffiles.value)));
       } catch (e) {}
       try {
-        const facts = await window.storage.get("il_costo_facturas_confirmadas", false);
+        const facts = await storage.get("il_costo_facturas_confirmadas", false);
         if (facts && facts.value) setFacturasConfirmadas(JSON.parse(facts.value));
       } catch (e) {}
       try {
-        const c = await window.storage.get("il_costo_compras", false);
+        const c = await storage.get("il_costo_compras", false);
         if (c && c.value) setCompras(JSON.parse(c.value));
       } catch (e) {}
       try {
-        const vb = await window.storage.get("il_costo_ventas_biblioteca", false);
+        const vb = await storage.get("il_costo_ventas_biblioteca", false);
         if (vb && vb.value) setVentasBiblioteca(JSON.parse(vb.value));
       } catch (e) {}
       try {
-        const ds = await window.storage.get("il_costo_datos_sheet_id", false);
+        const ds = await storage.get("il_costo_datos_sheet_id", false);
         if (ds && ds.value) setDatosSheetId(ds.value);
       } catch (e) {}
       try {
-        const vs = await window.storage.get("il_costo_ventas_dash_id", false);
+        const vs = await storage.get("il_costo_ventas_dash_id", false);
         if (vs && vs.value) setVentasDashId(vs.value);
       } catch (e) {}
       setLoaded(true);
@@ -1700,59 +1737,59 @@ export default function CosteTeoricoApp() {
 
   useEffect(() => {
     if (!loaded) return;
-    window.storage.set("il_costo_compras", JSON.stringify(compras), false).catch(() => {});
+    storage.set("il_costo_compras", JSON.stringify(compras), false).catch(() => {});
   }, [compras, loaded]);
 
   useEffect(() => {
     if (!loaded) return;
-    window.storage.set("il_costo_ventas_biblioteca", JSON.stringify(ventasBiblioteca), false).catch(() => {
+    storage.set("il_costo_ventas_biblioteca", JSON.stringify(ventasBiblioteca), false).catch(() => {
       setVentasMsg("⚠ No se ha podido guardar la biblioteca (¿almacenamiento del navegador lleno?). Descarga o elimina archivos antiguos.");
     });
   }, [ventasBiblioteca, loaded]);
 
   useEffect(() => {
     if (!loaded) return;
-    window.storage.set("il_costo_datos_sheet_id", datosSheetId, false).catch(() => {});
+    storage.set("il_costo_datos_sheet_id", datosSheetId, false).catch(() => {});
   }, [datosSheetId, loaded]);
   useEffect(() => {
     if (!loaded) return;
-    window.storage.set("il_costo_ventas_dash_id", ventasDashId, false).catch(() => {});
+    storage.set("il_costo_ventas_dash_id", ventasDashId, false).catch(() => {});
   }, [ventasDashId, loaded]);
 
   // Guardar automáticamente inventarios (manual + archivos) y facturas confirmadas cuando cambian.
   // Se salta el primer render (antes de que termine de cargar lo persistido) para no sobrescribir con vacío.
   useEffect(() => {
     if (!loaded) return;
-    window.storage.set("il_costo_inv_inicial_manual", JSON.stringify(invInicialManual), false).catch(() => {});
+    storage.set("il_costo_inv_inicial_manual", JSON.stringify(invInicialManual), false).catch(() => {});
   }, [invInicialManual, loaded]);
   useEffect(() => {
     if (!loaded) return;
-    window.storage.set("il_costo_inv_final_manual", JSON.stringify(invFinalManual), false).catch(() => {});
+    storage.set("il_costo_inv_final_manual", JSON.stringify(invFinalManual), false).catch(() => {});
   }, [invFinalManual, loaded]);
   useEffect(() => {
     if (!loaded) return;
-    window.storage.set("il_costo_inv_inicial_files", JSON.stringify(invInicialFiles), false).catch(() => {});
+    storage.set("il_costo_inv_inicial_files", JSON.stringify(invInicialFiles), false).catch(() => {});
   }, [invInicialFiles, loaded]);
   useEffect(() => {
     if (!loaded) return;
-    window.storage.set("il_costo_inv_final_files", JSON.stringify(invFinalFiles), false).catch(() => {});
+    storage.set("il_costo_inv_final_files", JSON.stringify(invFinalFiles), false).catch(() => {});
   }, [invFinalFiles, loaded]);
   useEffect(() => {
     if (!loaded) return;
-    window.storage.set("il_costo_facturas_confirmadas", JSON.stringify(facturasConfirmadas), false).catch(() => {});
+    storage.set("il_costo_facturas_confirmadas", JSON.stringify(facturasConfirmadas), false).catch(() => {});
   }, [facturasConfirmadas, loaded]);
 
   const persistAliases = useCallback(async (next) => {
     setCustomAliases(next);
     try {
-      await window.storage.set("custom_aliases", JSON.stringify(next), false);
+      await storage.set("custom_aliases", JSON.stringify(next), false);
     } catch (e) {}
   }, []);
 
   const persistOverrides = useCallback(async (next) => {
     setRatioOverrides(next);
     try {
-      await window.storage.set("ratio_overrides", JSON.stringify(next), false);
+      await storage.set("ratio_overrides", JSON.stringify(next), false);
     } catch (e) {}
   }, []);
 
@@ -4635,3 +4672,10 @@ export default function CosteTeoricoApp() {
     </div>
   );
 }
+
+      ReactDOM.createRoot(document.getElementById("root")).render(
+        React.createElement(React.StrictMode, null, React.createElement(CosteTeoricoApp))
+      );
+    </script>
+  </body>
+</html>
